@@ -1,0 +1,10 @@
+[package]
+name = "@oberon/websocket-frames"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+files = ["src/**"]
+
+[dependencies]
+"@oberon/stdlib" = "^1.0.0"
+"@oberon/websocket" = "^1.0.0"

@@ -1,0 +1,22 @@
+MODULE Net.TCP;
+(* FOR TESTS ONLY, see Net/TCP.ob. Thing 1 is the door, and the others are the guests. *)
+IMPORT E := Host.Events;
+
+CONST Readable* = 1; Writable* = 2; Both* = 3;
+
+PROCEDURE Watch*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+BEGIN RETURN E.Set(events, stream.guest + 1, interest, token) END Watch;
+
+PROCEDURE Modify*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+BEGIN RETURN E.Set(events, stream.guest + 1, interest, token) END Modify;
+
+PROCEDURE Unwatch*(VAR events: E.Handle; VAR stream: Stream): INTEGER;
+BEGIN RETURN E.Set(events, stream.guest + 1, 0, 0) END Unwatch;
+
+PROCEDURE WatchListener*(VAR events: E.Handle; VAR listener: Listener; token: INTEGER): INTEGER;
+BEGIN RETURN E.Set(events, 1, Readable, token) END WatchListener;
+
+PROCEDURE UnwatchListener*(VAR events: E.Handle; VAR listener: Listener): INTEGER;
+BEGIN INC(rests) RETURN E.Set(events, 1, 0, 0) END UnwatchListener;
+
+END Net.TCP.

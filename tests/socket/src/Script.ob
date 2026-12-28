@@ -1,0 +1,166 @@
+MODULE Script;
+(* What the raw peer does in each scene. Main plays the other side with the library. *)
+IMPORT IO, R := Raw, TCP := Net.TCP, Text;
+
+CONST Request* = "GET /chat?room=1 HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://example.com\r\nCookie: id=7\r\nSec-WebSocket-Version: 13\r\n\r\n";
+      Response* = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+      (* The library is the server *)
+      Cut* = 1; Slow* = 2; HalfFrame* = 3; NoAnswer* = 4; LateAnswer* = 5; NoRequest* = 6; Drip* = 7;
+      Evil* = 8; Plain* = 9; Deaf* = 10; Early* = 11; Large* = 12; PingFlood* = 13; HugeHead* = 14; Vanish* = 15;
+      Stalls* = 16; Steady* = 17; Empty* = 18; Idles* = 27; Sips* = 28; Returns* = 29;
+      (* The library is the client *)
+      Greets* = 20; Masks* = 21; Denies* = 22; Lies* = 23; Silent* = 24; Closes* = 25; Mute* = 26;
+      Rest = 1000000000;   (* all that still comes *)
+      Rules* = 100;   (* and up: break one rule *)
+      RuleCount* = 21;
+
+(* What a client sends to break a rule, and the code that must come back. *)
+PROCEDURE Rule*(i: INTEGER; VAR wire: STRING; VAR code: INTEGER);
+BEGIN
+  code := 1002;
+  CASE i OF
+    0: wire := "8105 48656c6c6f"                  (* no mask *)
+  | 1: wire := "c181 00000000 61"                 (* a reserved bit *)
+  | 2: wire := "8380 00000000"                    (* a reserved data opcode *)
+  | 3: wire := "8b80 00000000"                    (* a reserved control opcode *)
+  | 4: wire := "0980 00000000"                    (* a fragmented Ping *)
+  | 5: wire := "89fe 007e 00000000"               (* a Ping of 126 bytes *)
+  | 6: wire := "8080 00000000"                    (* a continuation of nothing *)
+  | 7: wire := "0181 00000000 61 8181 00000000 62" (* a message inside a message *)
+  | 8: wire := "81fe 0001 00000000 61"            (* a length that is not minimal *)
+  | 9: wire := "81ff 0000000000000001 00000000 61"
+  | 10: wire := "81ff 8000000000000000 00000000"  (* the highest bit of the length *)
+  | 11: wire := "8881 00000000 03"                (* half a close code *)
+  | 12: wire := "8882 00000000 03ed"              (* close code 1005 *)
+  | 13: wire := "8882 00000000 0000"              (* close code 0 *)
+  | 14: wire := "8182 00000000 c328"; code := 1007 (* not UTF-8 *)
+  | 15: wire := "8183 00000000 eda080"; code := 1007 (* a surrogate *)
+  | 16: wire := "0181 00000000 e2 8081 00000000 82"; code := 1007 (* half a character *)
+  | 17: wire := "8883 00000000 03e8 ff"; code := 1007 (* a reason that is not UTF-8 *)
+  | 18: wire := "82fe 03e9 00000000"; code := 1009 (* 1001 bytes. The limit is 1000 *)
+  | 19: wire := "0281 00000000 61 80fe 03e8 00000000"; code := 1009 (* 1 + 1000 bytes *)
+  | 20: wire := "82ff 7fffffffffffffff 00000000"; code := 1009
+  END
+END Rule;
+
+PROCEDURE CloseFrame(code: INTEGER): BYTES;
+VAR two: ARRAY 2 OF BYTE;
+BEGIN two[0] := code DIV 256; two[1] := code MOD 256
+RETURN R.Hex("8802") + BYTES(two)
+END CloseFrame;
+
+PROCEDURE AsClient(scene: INTEGER; VAR s: TCP.Stream);
+VAR wire, text: STRING; code, i: INTEGER;
+BEGIN
+  IF scene = Cut THEN
+    (* Everything, one byte at a time: Hello in two fragments with a Ping between them. *)
+    R.Send(s, Text.Encode(Request), 1); R.Expect(s, Text.Encode(Response));
+    R.Send(s, R.Hex("0183 37fa213d 7f9f4d 8982 01020304 696b 8082 00000000 6c6f"), 1);
+    R.Expect(s, R.Hex("8a02 6869")); R.Expect(s, R.Hex("8105 48656c6c6f"));
+    R.Send(s, R.Hex("8283 00000000 00ff80"), 1); R.Expect(s, R.Hex("8203 00ff80"));
+    R.Send(s, R.Hex("8885 01020304 02ea 617d64"), 1);
+    R.Expect(s, R.Hex("8802 03e8")); R.ExpectEnd(s)
+  ELSIF scene = Slow THEN
+    R.Send(s, Text.Encode(Request), 1000); R.Expect(s, Text.Encode(Response));
+    R.Send(s, R.Hex("8184 00000000 61 e2"), 1000); R.Pause(1000); R.Send(s, R.Hex("82ac"), 1000);
+    R.Expect(s, R.Hex("8802 03e8")); R.Send(s, R.Hex("8882 00000000 03e8"), 1000); R.ExpectEnd(s)
+  ELSIF scene = HalfFrame THEN
+    R.Send(s, Text.Encode(Request) + R.Hex("8185 00000000 61"), 1000); R.Expect(s, Text.Encode(Response));
+    ASSERT(TCP.ShutdownWrite(s) = IO.Ok); R.ExpectEnd(s)
+  ELSIF scene = NoAnswer THEN
+    R.Send(s, Text.Encode(Request), 1000); R.Expect(s, Text.Encode(Response));
+    R.Expect(s, R.Hex("8806 03e9 62796521")); R.ExpectEnd(s)
+  ELSIF scene = LateAnswer THEN
+    (* Messages and a Ping that crossed our Close, and then the answer. *)
+    R.Send(s, Text.Encode(Request), 1000); R.Expect(s, Text.Encode(Response) + R.Hex("8802 0bb8"));
+    R.Send(s, R.Hex("8181 00000000 61 8980 00000000 8882 00000000 0bb8"), 1); R.ExpectEnd(s)
+  ELSIF scene = NoRequest THEN R.ExpectEnd(s)
+  ELSIF scene = Drip THEN
+    (* A byte now and then keeps every single wait short. The whole must still end. *)
+    R.Send(s, Text.Encode("GET / HTTP/1.1\r\nA: "), 1000);
+    FOR i := 1 TO 40 DO R.Pause(50); R.Trickle(s) END
+  ELSIF scene = Evil THEN
+    ASSERT(Text.Replace(Request, "example.com", "evil.example", text)); R.Send(s, Text.Encode(text), 1000);
+    R.Expect(s, Text.Encode("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")); R.ExpectEnd(s)
+  ELSIF scene = Plain THEN
+    R.Send(s, Text.Encode("GET / HTTP/1.1\r\nHost: a\r\n\r\n"), 1000);
+    R.Expect(s, Text.Encode("HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nConnection: Upgrade, close\r\nContent-Length: 0\r\n\r\n"));
+    R.ExpectEnd(s)
+  ELSIF scene = Deaf THEN
+    R.Send(s, Text.Encode(Request), 1000); R.Expect(s, Text.Encode(Response)); R.Pause(6000)
+  ELSIF scene = Early THEN
+    (* Main plays an HTTP server that has read the first frame together with the request. *)
+    R.Expect(s, R.Hex("8103 616263")); R.Send(s, R.Hex("8880 00000000"), 1000);
+    R.Expect(s, R.Hex("8800")); R.ExpectEnd(s)
+  ELSIF scene = PingFlood THEN
+    (* Pings without end must not keep Receive from returning in time. *)
+    R.Send(s, Text.Encode(Request), 1000); R.Expect(s, Text.Encode(Response));
+    FOR i := 1 TO 40 DO
+      R.Pause(20); R.Send(s, R.Hex("8980 00000000"), 1000); R.Expect(s, R.Hex("8a00"))
+    END;
+    R.Send(s, R.Hex("8880 00000000"), 1000); R.Expect(s, R.Hex("8800")); R.ExpectEnd(s)
+  ELSIF scene = HugeHead THEN
+    ASSERT(Text.Repeat("x", 17000, text)); R.Send(s, Text.Encode("GET /" + text), 1000);
+    R.Expect(s, Text.Encode("HTTP/1.1 431 Request")); (* the rest is checked elsewhere *)
+  ELSIF scene = Vanish THEN
+    R.Send(s, Text.Encode(Request), 1000); R.Expect(s, Text.Encode(Response))
+  ELSIF scene < Rules THEN
+    R.Send(s, Text.Encode(Request), 1000); R.Expect(s, Text.Encode(Response));
+    IF scene = Stalls THEN R.Send(s, R.Hex("8184 00000000 61"), 1000); R.Swallow(s, Rest)
+    ELSIF scene = Steady THEN
+      (* 30000 bytes in 3 s. *)
+      R.Send(s, R.Hex("82fe 7530 00000000"), 1000); ASSERT(Text.Repeat("x", 1000, text)); IF ~R.Pour(s, Text.Encode(text), 100, 30) THEN R.Swallow(s, Rest) END
+    ELSIF scene = Empty THEN
+      (* A message of nothing but fragments without content. *)
+      R.Send(s, R.Hex("0180 00000000"), 1000); ASSERT(Text.Repeat("0080 00000000 ", 20, text)); ASSERT(R.Pour(s, R.Hex(text), 10, 400))
+    ELSIF scene = Idles THEN R.Pause(1500); R.Send(s, R.Hex("8181 00000000 61"), 1000); R.Swallow(s, Rest)
+    ELSIF scene = Sips THEN R.Swallow(s, Rest)     (* Net.TCP on the other side makes him slow *)
+    ELSE R.Send(s, R.Hex("8182 00000000 61"), 1000); R.Pause(3500); R.Send(s, R.Hex("62"), 1000); R.Swallow(s, Rest) END
+  ELSE
+    Rule(scene - Rules, wire, code);
+    R.Send(s, Text.Encode(Request), 1000); R.Expect(s, Text.Encode(Response)); R.Send(s, R.Hex(wire), 1);
+    R.Expect(s, CloseFrame(code)); R.ExpectEnd(s)
+  END
+END AsClient;
+
+(* Read a request of the known length. The library's random source is fixed in this test, so its key
+   is that of the RFC, and so is the answer. *)
+PROCEDURE TakeRequest(VAR s: TCP.Stream);
+BEGIN
+  R.Expect(s, Text.Encode("GET /x HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+END TakeRequest;
+
+PROCEDURE AsServer(scene: INTEGER; VAR s: TCP.Stream);
+BEGIN
+  IF scene # Silent THEN TakeRequest(s) END;
+  IF scene = Greets THEN
+    (* The first message comes in one piece with the response. *)
+    R.Send(s, Text.Encode(Response) + R.Hex("8102 6869"), 1000);
+    R.Expect(s, R.Hex("8185 37fa213d 7f9f4d5158"));            (* the masked Hello of the RFC *)
+    R.Expect(s, R.Hex("8285 37fa213e 7f9f4d5258"));            (* the same content under a new mask *)
+    R.Send(s, R.Hex("8901 21 8100"), 1); R.Expect(s, R.Hex("8a81 37fa213f 16"));
+    R.Expect(s, R.Hex("8882 37fa2140 3412"));
+    R.Send(s, R.Hex("8802 03e8"), 1); R.ExpectEnd(s)
+  ELSIF scene = Masks THEN
+    R.Send(s, Text.Encode(Response) + R.Hex("8185 37fa213d 7f9f4d5158"), 1000);
+    R.Expect(s, R.Hex("8882 37fa213d 3410")); R.ExpectEnd(s)
+  ELSIF scene = Denies THEN
+    R.Send(s, Text.Encode("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"), 3)
+  ELSIF scene = Lies THEN
+    R.Send(s, Text.Encode("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"), 1000)
+  ELSIF scene = Mute THEN R.Send(s, Text.Encode(Response), 1000); R.ExpectEnd(s)
+  ELSIF scene = Closes THEN
+    R.Send(s, Text.Encode(Response) + R.Hex("8806 0fa0 62796521"), 1000);
+    R.Expect(s, R.Hex("8882 37fa213d 385a")); R.ExpectEnd(s)
+  ELSE R.Pause(2000)
+  END
+END AsServer;
+
+PROCEDURE Play*(scene: INTEGER; port: STRING);
+VAR s: TCP.Stream;
+BEGIN
+  R.Dial(port, s);
+  IF (scene >= Greets) & (scene <= Mute) THEN AsServer(scene, s) ELSE AsClient(scene, s) END;
+  R.Hang(s)
+END Play;
+END Script.

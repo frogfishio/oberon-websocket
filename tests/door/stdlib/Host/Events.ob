@@ -1,0 +1,67 @@
+MODULE Host.Events;
+(* FOR TESTS ONLY, see Net/TCP.ob in this folder: waits for the visitors who exist only there. *)
+IMPORT Time;
+
+CONST Things* = 200; Sets = 1000;   (* what can be waited for, and event queues of one program *)
+
+TYPE Handle* = RECORD id: INTEGER END;
+
+VAR
+  isEmpty, flickers: BOOLEAN;     (* the system gives no file handle, or only every second time *)
+  asked*, open*: INTEGER;           (* calls of Create, and event queues that nobody has closed *)
+  ready: ARRAY Things OF INTEGER;  (* what each thing could do now: 1 is read, 2 is write *)
+  watched: ARRAY Things OF RECORD set, interest, token: INTEGER END;
+  isOpen: ARRAY Sets OF BOOLEAN; last: INTEGER;
+
+PROCEDURE SetReady*(thing, flags: INTEGER);
+BEGIN ready[thing] := flags
+END SetReady;
+
+PROCEDURE Lack*(none, everySecond: BOOLEAN);
+BEGIN isEmpty := none; flickers := everySecond; asked := 0
+END Lack;
+
+PROCEDURE Create*(VAR events: Handle): INTEGER;
+VAR code, id: INTEGER;
+BEGIN
+  INC(asked);
+  IF isEmpty OR flickers & ODD(asked) THEN code := 6
+  ELSE id := 1; WHILE isOpen[id] DO INC(id) END; isOpen[id] := TRUE; events.id := id; INC(open) END
+RETURN code
+END Create;
+
+PROCEDURE Close*(VAR events: Handle): INTEGER;
+VAR code: INTEGER;
+BEGIN IF events.id = 0 THEN code := 5 ELSE isOpen[events.id] := FALSE; events.id := 0; DEC(open) END
+RETURN code
+END Close;
+
+(* No interest takes the thing out. *)
+PROCEDURE Set*(VAR events: Handle; thing, interest, token: INTEGER): INTEGER;
+BEGIN ASSERT(isOpen[events.id]); watched[thing].set := events.id; watched[thing].interest := interest; watched[thing].token := token
+RETURN 0
+END Set;
+
+PROCEDURE IsReady(events: Handle; thing: INTEGER; VAR flags: INTEGER): BOOLEAN;
+BEGIN
+  flags := 0;
+  IF watched[thing].set = events.id THEN
+    IF ODD(watched[thing].interest) & ODD(ready[thing]) THEN flags := 1 END;
+    IF (watched[thing].interest >= 2) & (ready[thing] >= 2) THEN INC(flags, 2) END
+  END
+RETURN flags # 0
+END IsReady;
+
+(* Who was told of last comes last the next time. *)
+PROCEDURE Wait*(VAR events: Handle; millis: INTEGER; VAR token, flags: INTEGER): INTEGER;
+VAR clock: Time.Clock; begun: Time.Instant; took: Time.Duration; code, i, thing: INTEGER;
+BEGIN
+  code := 3; ASSERT(isOpen[events.id]); i := 1;
+  WHILE (code = 3) & (i <= Things) DO
+    thing := (last + i) MOD Things; IF IsReady(events, thing, flags) THEN code := 0; token := watched[thing].token; last := thing END; INC(i)
+  END;
+  IF code = 3 THEN Time.Now(clock, begun); REPEAT ASSERT(Time.Since(clock, begun, took)) UNTIL Time.InMilliseconds(took) >= millis END
+RETURN code
+END Wait;
+
+END Host.Events.

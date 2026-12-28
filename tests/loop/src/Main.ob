@@ -1,0 +1,257 @@
+MODULE Main;
+(* What AttachToLoop promises, with both ends in this one process: if any call waited for the other end, it would wait for ever, or until a
+   time that is long here. The other end is a plain stream that writes its frames byte for byte. With the stand-in for Net.TCP in
+   tests/loop/stdlib: the system would hold megabytes for an end that does not read. *)
+IMPORT Paces := WebSocket.Internal.Pace, WebSocket, H := WebSocket.Handshake, E := Host.Events, IP := Net.IP, S := Net.Status, TCP := Net.TCP, Bytes, M := Bytes.Managed, IO, Text, Time;
+
+CONST Needed = TCP.StandIn;   (* no StandIn? This test needs the module Net.TCP from tests/loop/stdlib, see README, Running the tests *)
+      Big = 1000000;   (* four times what the stand-in keeps for a connection *)
+
+VAR listener: TCP.Listener; here: IP.Endpoint; there: TCP.Stream; ws: WebSocket.Socket; got: WebSocket.Message; settings: WebSocket.Settings;
+    port: INTEGER; none, data: BYTES; block: ARRAY 65536 OF BYTE; begun: Time.Instant;
+
+PROCEDURE Start;
+VAR clock: Time.Clock;
+BEGIN Time.Now(clock, begun)
+END Start;
+
+PROCEDURE Millis(): INTEGER;
+VAR clock: Time.Clock; span: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, begun, span))
+RETURN Time.InMilliseconds(span)
+END Millis;
+
+(* A new pair of ends. *)
+PROCEDURE Pair(received: BYTES);
+VAR stream: TCP.Stream; fresh: WebSocket.Socket; code: INTEGER;
+BEGIN
+  IF WebSocket.IsOpen(ws) THEN code := WebSocket.Close(ws, WebSocket.Normal, "") END;
+  code := TCP.Close(there); WHILE WebSocket.Advance(ws) DO END;
+  code := TCP.Connect(there, here); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)); ASSERT(WebSocket.NextStream(listener, stream, 10000) = WebSocket.Ok);
+  WHILE code = IO.WouldBlock DO code := TCP.Finish(there) END;
+  ws := fresh; ASSERT(WebSocket.AttachToLoop(ws, stream, received, settings) = WebSocket.Ok); ASSERT(WebSocket.Wants(ws) = TCP.Readable)
+END Pair;
+
+(* One frame with a mask of zeros. *)
+PROCEDURE Frame(first: INTEGER; content: BYTES): BYTES;
+VAR head: ARRAY 8 OF BYTE; result: BYTES; count: INTEGER;
+BEGIN
+  head[0] := first; ASSERT(LEN(content) < 65536);
+  IF LEN(content) < 126 THEN head[1] := 128 + LEN(content); count := 6 ELSE head[1] := 254; head[2] := LEN(content) DIV 256; head[3] := LEN(content) MOD 256; count := 8 END;
+  ASSERT(M.Freeze(head, count, result) = M.Ok)
+RETURN result + content
+END Frame;
+
+PROCEDURE Code(code: INTEGER): BYTES;
+VAR two: ARRAY 2 OF BYTE;
+BEGIN two[0] := code DIV 256; two[1] := code MOD 256
+RETURN BYTES(two)
+END Code;
+
+PROCEDURE Send(value: BYTES);
+VAR part: Bytes.Range; n: INTEGER;
+BEGIN
+  part.count := LEN(value); ASSERT(M.CopyFrom(value, part, block, 0)); ASSERT(TCP.WriteSome(there, block, 0, LEN(value), n) = IO.Ok); ASSERT(n = LEN(value))
+END Send;
+
+(* Loopback needs a moment. *)
+PROCEDURE Next(): INTEGER;
+VAR status: INTEGER;
+BEGIN Start; REPEAT status := WebSocket.Receive(ws, got) UNTIL (status # WebSocket.Later) OR (Millis() > 5000)
+RETURN status
+END Next;
+
+(* The next bytes that the other end gets. -1 is its end, -2 that nothing has come. *)
+PROCEDURE Read(): INTEGER;
+VAR one: ARRAY 1 OF BYTE; code, n, result: INTEGER;
+BEGIN
+  Start; REPEAT code := TCP.ReadSome(there, one, 0, 1, n) UNTIL (code # IO.WouldBlock) OR (Millis() > 5000);
+  IF n = 1 THEN result := one[0] ELSIF code = IO.WouldBlock THEN result := -2 ELSE result := -1 END
+RETURN result
+END Read;
+
+(* 0 if nothing has come, 1 at the end of the stream, 2 for a byte. *)
+PROCEDURE Peek(): INTEGER;
+VAR one: ARRAY 1 OF BYTE; code, n, result: INTEGER;
+BEGIN code := TCP.ReadSome(there, one, 0, 1, n); IF n = 1 THEN result := 2 ELSIF code = IO.WouldBlock THEN result := 0 ELSE result := 1 END
+RETURN result
+END Peek;
+
+(* So many zeros. *)
+PROCEDURE Zeros(count: INTEGER): BYTES;
+VAR result: BYTES; zeros: ARRAY 2000 OF BYTE;
+BEGIN ASSERT(M.Freeze(zeros, count, result) = M.Ok)
+RETURN result
+END Zeros;
+
+PROCEDURE Together;
+VAR two: BYTES;
+BEGIN
+  two := Frame(129, Text.Encode("a")) + Frame(129, none) + Frame(129, Text.Encode("b"));
+  (* Three messages arrive at once: no event will tell of the second and the third. *)
+  Pair(none); ASSERT(~WebSocket.HasMore(ws)); Send(two);
+  ASSERT((Next() = WebSocket.Ok) & (got.text = "a")); ASSERT(WebSocket.Advance(ws)); ASSERT(WebSocket.HasMore(ws));
+  ASSERT((WebSocket.Receive(ws, got) = WebSocket.Ok) & (got.text = "")); ASSERT(WebSocket.HasMore(ws));
+  ASSERT((WebSocket.Receive(ws, got) = WebSocket.Ok) & (got.text = "b")); ASSERT(~WebSocket.HasMore(ws)); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Later);
+  (* The same if they came with the request. *)
+  Pair(two); ASSERT(WebSocket.HasMore(ws)); ASSERT((WebSocket.Receive(ws, got) = WebSocket.Ok) & (got.text = "a"));
+  ASSERT(WebSocket.HasMore(ws)); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok); ASSERT((WebSocket.Receive(ws, got) = WebSocket.Ok) & (got.text = "b")); ASSERT(~WebSocket.HasMore(ws));
+  (* Half a message is kept until the rest comes. *)
+  Pair(none); Send(Frame(1, Text.Encode("ab"))); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Later); Send(Frame(128, Text.Encode("c"))); ASSERT((Next() = WebSocket.Ok) & (got.text = "abc"))
+END Together;
+
+(* The other end does not read. *)
+PROCEDURE Queue;
+VAR events, others: E.Handle; big: BYTES; i, n, code, token, flags, seen, count, first: INTEGER; stays: BOOLEAN;
+BEGIN
+  ASSERT(S.FromHost(E.Create(events)) = IO.Ok); big := none; FOR i := 0 TO LEN(block) - 1 DO block[i] := i * 7 MOD 251 END; WHILE LEN(big) < Big DO big := big + BYTES(block) END;
+  Pair(none); ASSERT(WebSocket.Watch(ws, events, 5) = WebSocket.Ok); ASSERT(S.FromHost(E.Wait(events, 0, token, flags)) = IO.WouldBlock);
+  Send(Frame(129, Text.Encode("a"))); ASSERT((S.FromHost(E.Wait(events, 5000, token, flags)) = IO.Ok) & (token = 5)); ASSERT(Next() = WebSocket.Ok);
+  ASSERT(WebSocket.SendBytes(ws, big) = WebSocket.Ok); ASSERT(WebSocket.SendBytes(ws, big) = WebSocket.QueueFull); ASSERT(WebSocket.SendText(ws, "x") = WebSocket.QueueFull);
+  ASSERT(WebSocket.Wants(ws) = TCP.Writable);  (* nothing is read *)
+  Send(Frame(129, Text.Encode("b"))); Start; REPEAT ASSERT(WebSocket.Receive(ws, got) = WebSocket.Later) UNTIL Millis() >= 100; ASSERT(~WebSocket.HasMore(ws));   (* nothing is taken now *)
+  ASSERT(S.FromHost(E.Wait(events, 0, token, flags)) = IO.WouldBlock);    (* nothing to do, though a message has come: the loop sleeps *)
+  (* It reads after all: everything comes, in order, and the message that had to wait is answered. *)
+  count := 0; seen := 0; Start;
+  REPEAT
+    code := TCP.ReadSome(there, block, 0, LEN(block), n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock));
+    FOR i := 0 TO n - 1 DO IF count = 0 THEN first := block[i]; ASSERT(first = 130) ELSIF count >= 10 THEN ASSERT(block[i] = (count - 10) MOD 65536 * 7 MOD 251) END; INC(count) END;
+    stays := WebSocket.Advance(ws); ASSERT(stays)
+  UNTIL (count = LEN(big) + 10) OR (Millis() > 60000);
+  ASSERT(count = LEN(big) + 10); ASSERT(WebSocket.Wants(ws) = TCP.Readable); ASSERT((S.FromHost(E.Wait(events, 5000, token, flags)) = IO.Ok) & (token = 5));
+  ASSERT((WebSocket.Receive(ws, got) = WebSocket.Ok) & (got.text = "b")); ASSERT(WebSocket.SendText(ws, "c") = WebSocket.Ok); ASSERT((Read() = 129) & (Read() = 1) & (Read() = 99));
+  (* Send to it while serving somebody else. It reads later, and the events tell of it, though nobody has called anything for it. *)
+  ASSERT(S.FromHost(E.Wait(events, 0, token, flags)) = IO.WouldBlock); ASSERT(WebSocket.SendBytes(ws, big) = WebSocket.Ok);
+  Start; REPEAT code := TCP.ReadSome(there, block, 0, LEN(block), n) UNTIL (code = IO.WouldBlock) & (Millis() >= 200);
+  ASSERT((S.FromHost(E.Wait(events, 5000, token, flags)) = IO.Ok) & (token = 5));  (* told without a call *)
+  (* Another token, and then other events. *)
+  Pair(none); ASSERT(WebSocket.Watch(ws, events, 5) = WebSocket.Ok); ASSERT(WebSocket.Watch(ws, events, 6) = WebSocket.Ok); Send(Frame(129, Text.Encode("d")));
+  ASSERT((S.FromHost(E.Wait(events, 5000, token, flags)) = IO.Ok) & (token = 6));  (* the new token *)
+  ASSERT(S.FromHost(E.Create(others)) = IO.Ok); ASSERT(WebSocket.Watch(ws, others, 7) = WebSocket.Ok); ASSERT((S.FromHost(E.Wait(others, 5000, token, flags)) = IO.Ok) & (token = 7));
+  ASSERT(S.FromHost(E.Wait(events, 0, token, flags)) = IO.WouldBlock); ASSERT(Next() = WebSocket.Ok);  (* the old ones are silent *)
+  code := E.Close(events); code := E.Close(others)
+END Queue;
+
+(* The times. The other end stays and does nothing. *)
+PROCEDURE Ends;
+VAR big: BYTES; i, code, answers: INTEGER;
+BEGIN
+  settings.timeoutMillis := 300; settings.closeMillis := 300; big := none; WHILE LEN(big) < Big DO big := big + BYTES(block) END;
+  Pair(none); Send(Frame(1, Text.Encode("ab"))); ASSERT(Next() = WebSocket.Lost); ASSERT((Millis() >= 299) & (Millis() < 5000)); ASSERT(~WebSocket.Advance(ws));      (* half *)
+  Pair(none); Start; ASSERT(WebSocket.SendBytes(ws, big) = WebSocket.Ok); WHILE WebSocket.Advance(ws) & (Millis() < 5000) DO END; ASSERT((Millis() >= 299) & (Millis() < 5000)); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed);      (* unread *)
+  (* It breaks a rule: it is told, its other bytes are dropped, and it has to go. *)
+  settings.closeMillis := 1000;
+  Pair(none); Send(Frame(131, none)); ASSERT(Next() = WebSocket.ProtocolError); ASSERT(~WebSocket.IsOpen(ws)); ASSERT(WebSocket.Advance(ws) & (WebSocket.Wants(ws) = TCP.Readable));
+  ASSERT(WebSocket.SendText(ws, "x") = WebSocket.Closed); ASSERT((WebSocket.AttachToLoop(ws, there, none, settings) = WebSocket.Busy)); Send(BYTES(block)); ASSERT(WebSocket.Advance(ws));
+  ASSERT((Read() = 136) & (Read() = 2) & (Read() = 3) & (Read() = 234) & (Read() = -1));
+  Start; WHILE WebSocket.Advance(ws) & (Millis() < 5000) DO END; ASSERT(Millis() < 5000); ASSERT(WebSocket.Wants(ws) = 0);                  (* rule *)
+  (* It says good-bye: it gets the answer and the end of the stream at once, and then it may hang up. *)
+  settings.closeMillis := 60000;
+  Pair(none); Send(Frame(136, Code(1000) + Text.Encode("bye"))); ASSERT(Next() = WebSocket.Closed); ASSERT((WebSocket.CloseCode(ws) = 1000) & (WebSocket.CloseReason(ws) = "bye")); ASSERT(WebSocket.Advance(ws));
+  ASSERT((Read() = 136) & (Read() = 2) & (Read() = 3) & (Read() = 232) & (Read() = -1));
+  code := TCP.Close(there); Start; WHILE WebSocket.Advance(ws) & (Millis() < 5000) DO END; ASSERT(Millis() < 5000);                          (* hung up *)
+  (* We say good-bye: what comes until its answer is dropped. *)
+  Pair(none); ASSERT(WebSocket.Close(ws, WebSocket.GoingAway, "") = WebSocket.Ok); ASSERT(WebSocket.Advance(ws)); ASSERT((Read() = 136) & (Read() = 2) & (Read() = 3) & (Read() = 233));
+  Send(Frame(129, Text.Encode("late")) + Frame(136, Code(1001))); Start; WHILE (WebSocket.CloseCode(ws) # 1001) & (Millis() < 5000) DO ASSERT(WebSocket.Advance(ws)) END; ASSERT(Read() = -1);
+  (* What waits is sent before the Close. *)
+  settings.timeoutMillis := 0; settings.closeMillis := 0;
+  Pair(none); ASSERT(WebSocket.SendBytes(ws, big) = WebSocket.Ok); ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Ok); ASSERT(WebSocket.Wants(ws) = TCP.Writable);
+  answers := 0; Start; REPEAT code := TCP.ReadSome(there, block, 0, LEN(block), i); INC(answers, i); ASSERT(WebSocket.Advance(ws)) UNTIL (answers >= LEN(big) + 14) OR (Millis() > 60000);
+  ASSERT(answers = LEN(big) + 14); ASSERT((block[i - 4] = 136) & (block[i - 3] = 2) & (block[i - 2] = 3) & (block[i - 1] = 232));
+  (* That is so too when the peer has to go. *)
+  settings.maxQueued := 2 * LEN(big); Pair(none); settings.maxQueued := 0; ASSERT(WebSocket.SendBytes(ws, big) = WebSocket.Ok); Send(Frame(131, none)); ASSERT(Next() = WebSocket.ProtocolError);
+  answers := 0; Start; REPEAT code := TCP.ReadSome(there, block, 0, LEN(block), i); INC(answers, i) UNTIL ~WebSocket.Advance(ws) OR (answers >= LEN(big) + 14) OR (Millis() > 60000);
+  ASSERT(answers = LEN(big) + 14)  (* the rest first *)
+END Ends;
+
+(* The defaults that README promises, and the end of a call that waits. *)
+PROCEDURE Defaults;
+VAR empty: WebSocket.Settings; fresh: WebSocket.Socket; stream: TCP.Stream; eight: ARRAY 14 OF BYTE; code, i: INTEGER;
+
+  (* The first bytes of a message of so many. *)
+  PROCEDURE Announce(size: INTEGER): BYTES;
+  VAR i: INTEGER;
+  BEGIN eight[0] := 130; eight[1] := 255; FOR i := 9 TO 2 BY -1 DO eight[i] := size MOD 256; size := size DIV 256 END
+  RETURN BYTES(eight)
+  END Announce;
+
+  (* The same with calls that wait. *)
+  PROCEDURE Waiting;
+  BEGIN
+    IF WebSocket.IsOpen(ws) THEN code := WebSocket.Close(ws, WebSocket.Normal, "") END; code := TCP.Close(there); WHILE WebSocket.Advance(ws) DO END;
+    code := TCP.Connect(there, here); ASSERT(WebSocket.NextStream(listener, stream, 10000) = WebSocket.Ok); WHILE code = IO.WouldBlock DO code := TCP.Finish(there) END;
+    ws := fresh; ASSERT(WebSocket.Attach(ws, stream, none, settings) = WebSocket.Ok)
+  END Waiting;
+
+BEGIN
+  settings := empty; Pair(Announce(65536)); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Later); Pair(Announce(65537)); ASSERT(WebSocket.Receive(ws, got) = WebSocket.TooLarge);
+  settings.receiveMillis := 1; settings.closeMillis := 1; Waiting; Send(Announce(16777216)); FOR i := 1 TO 20 DO ASSERT(WebSocket.Receive(ws, got) = WebSocket.TimedOut) END;
+  Waiting; Send(Announce(16777217)); code := WebSocket.TimedOut; Start; WHILE (code = WebSocket.TimedOut) & (Millis() < 5000) DO code := WebSocket.Receive(ws, got) END; ASSERT(code = WebSocket.TooLarge);
+  (* 1024 bytes a second: 1000 are too few and 1100 are enough, once. *)
+  settings := empty; settings.timeoutMillis := 1000;
+  Pair(Announce(65536) + Zeros(1000)); ASSERT(Next() = WebSocket.Lost); ASSERT((Millis() >= 900) & (Millis() < 1900));
+  Pair(Announce(65536) + Zeros(1100)); ASSERT(Next() = WebSocket.Lost); ASSERT((Millis() >= 1900) & (Millis() < 5000));
+  (* The peer answers our Close with nonsense: that is the end. *)
+  settings := empty; settings.closeMillis := 5000; Waiting; Send(Frame(131, none) + Frame(136, Code(1000))); Start; ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.ProtocolError); ASSERT(WebSocket.CloseCode(ws) = WebSocket.NoClose);
+  Pair(none); Send(Frame(131, none)); ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Ok); FOR i := 1 TO 4 DO code := Read() END; Start; REPEAT code := Peek() UNTIL (code # 0) OR ~WebSocket.Advance(ws) OR (Millis() > 5000); ASSERT(code = 1)
+END Defaults;
+
+PROCEDURE Pings;
+VAR many: BYTES; i, n, code, pongs, large: INTEGER;
+BEGIN
+  (* Many that come together get one answer, that to the last. *)
+  FOR i := 10 TO 14 DO many := many + Frame(137, Text.Encode(Text.FromInt(i))) END;
+  Pair(none); Send(many); Send(Frame(129, Text.Encode("a"))); ASSERT((Next() = WebSocket.Ok) & (got.text = "a")); ASSERT((Read() = 138) & (Read() = 2) & (Read() = 49) & (Read() = 52)); ASSERT(Peek() = 0);  (* one Pong *)
+  settings.maxQueued := 1024; Pair(none);
+  (* Fill what the stand-in holds until it takes no more for a while, so that at last a few of our bytes wait. First with 260 larger messages:
+     each of them is a write of its own, and the system may need 256 bytes for the smallest. *)
+  Start; REPEAT IF WebSocket.Wants(ws) # TCP.Both THEN IF large < 260 THEN INC(large); n := 1000 ELSE n := 10 END; ASSERT(WebSocket.SendBytes(ws, Zeros(n)) = WebSocket.Ok); Start END; ASSERT(WebSocket.Advance(ws)) UNTIL Millis() >= 300;
+  FOR i := 1 TO 200 DO Send(Frame(137, Zeros(125))); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Later) END;
+  Send(Frame(129, Text.Encode("a"))); ASSERT((Next() = WebSocket.Ok) & (got.text = "a"));  (* room for it *)
+  ASSERT(WebSocket.SendText(ws, "answer") = WebSocket.Ok);
+  pongs := 0; Start;
+  REPEAT code := TCP.ReadSome(there, block, 0, LEN(block), n); FOR i := 0 TO n - 1 DO IF block[i] = 138 THEN INC(pongs) END END; ASSERT(WebSocket.Advance(ws)) UNTIL (n > 0) & (block[n - 1] = ORD("r")) OR (Millis() > 60000);
+  ASSERT((pongs > 0) & (pongs < 100))
+END Pings;
+
+(* One call moves 16 KiB at most, however much is there. *)
+PROCEDURE Turn;
+VAR big: BYTES; n, all, code: INTEGER;
+BEGIN
+  FOR n := 1 TO 30 DO big := big + Zeros(2000) END;
+  settings.maxQueued := 0; settings.timeoutMillis := 0; settings.closeMillis := 0;
+  Pair(none); Send(Frame(130, big)); Start; REPEAT UNTIL Millis() >= 100;  (* all of it has to be there, or Later says nothing *)
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Later);  (* a part of it *)
+  ASSERT((Next() = WebSocket.Ok) & (LEN(got.data) = 60000));
+  big := none; WHILE LEN(big) < Big DO big := big + BYTES(block) END; ASSERT(WebSocket.SendBytes(ws, big) = WebSocket.Ok);
+  Start; REPEAT code := TCP.ReadSome(there, block, 0, LEN(block), n); INC(all, n) UNTIL (code = IO.WouldBlock) & (Millis() >= 200); ASSERT(all < LEN(big));
+  ASSERT(WebSocket.Advance(ws)); all := 0; Start; REPEAT code := TCP.ReadSome(there, block, 0, LEN(block), n); INC(all, n) UNTIL (code = IO.WouldBlock) & (Millis() >= 200);
+  ASSERT((all > 0) & (all <= 16384));  (* a part of the rest *)
+  big := none; FOR n := 1 TO 100 DO big := big + Frame(137, none) END;
+  Pair(big + Frame(129, Text.Encode("a"))); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Later);  (* some of the frames *)
+  ASSERT(WebSocket.HasMore(ws)); ASSERT((Next() = WebSocket.Ok) & (got.text = "a"))
+END Turn;
+
+(* Whose time counts? The one that is given: by the real clock all these are over. *)
+PROCEDURE Times;
+VAR p: Paces.Pace; clock: Time.Clock; start, half, first, second: Time.Instant; span: Time.Duration;
+BEGIN
+  Time.Now(clock, start); Start; REPEAT UNTIL Millis() >= 50;
+  ASSERT(Time.Milliseconds(5, span)); ASSERT(Time.Deadline(start, span, half)); ASSERT(Time.Deadline(half, span, first)); ASSERT(Time.Milliseconds(20, span)); ASSERT(Time.Deadline(start, span, second));
+  p.millis := 10; p.rate := 1000; Paces.RenewAt(p, start); p.moved := 10;
+  ASSERT(Paces.InTimeAt(p, half) & (p.moved = 10));  (* before the end *)
+  ASSERT(Paces.InTimeAt(p, first) & (p.moved = 0)); p.moved := 9; ASSERT(~Paces.InTimeAt(p, second));
+  (* It never goes on after last, and without a rate not at all. *)
+  p.hasLast := TRUE; p.last := first; Paces.RenewAt(p, start); p.moved := 10; ASSERT(~Paces.InTimeAt(p, first));
+  p.hasLast := FALSE; p.rate := Paces.Never; Paces.RenewAt(p, start); p.moved := 10; ASSERT(~Paces.InTimeAt(p, first))
+END Times;
+
+PROCEDURE main(): INTEGER;
+VAR stream: TCP.Stream; fresh: WebSocket.Settings;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); ASSERT(TCP.Listen(listener, here, 8) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:" + Text.FromInt(port), here));
+  settings.maxQueued := 1023; ASSERT(WebSocket.AttachToLoop(ws, stream, none, settings) = WebSocket.InvalidRange); settings.maxQueued := 0;
+  Times; Together; Queue; Ends; Defaults; settings := fresh; Pings; Turn    (* Times is first: a time that is wrong everywhere is seen there, where no real clock counts *)
+RETURN 0
+END main;
+END Main.

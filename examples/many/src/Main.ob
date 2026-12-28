@@ -1,0 +1,12 @@
+MODULE Main;
+(* Echo for up to 1000 visitors at http://localhost:8080 and for programs that send no Origin. *)
+IMPORT Loop, WebSocket;
+
+VAR server: Loop.Server;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  IF Loop.Open(server, 8080, "http://localhost:8080 " + WebSocket.NoOrigin) THEN WHILE Loop.Turn(server, 1000) DO END END
+RETURN 1
+END main;
+END Main.

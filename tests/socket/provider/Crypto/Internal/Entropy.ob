@@ -1,0 +1,27 @@
+MODULE Crypto.Internal.Entropy;
+(* FOR TESTS ONLY, in place of the system's source. It is not random, so that the peer knows what to
+   expect: first the key of the RFC's handshake, then the RFC's mask, counting up. *)
+CONST Most* = 256;
+
+VAR draws: INTEGER; broken: BOOLEAN;
+
+PROCEDURE Restart*;
+BEGIN draws := 0
+END Restart;
+
+PROCEDURE Break*(value: BOOLEAN);
+BEGIN broken := value
+END Break;
+
+PROCEDURE Fetch*(VAR block: ARRAY OF BYTE): BOOLEAN;
+VAR nonce: STRING; i: INTEGER;
+BEGIN
+  IF draws = 0 THEN
+    nonce := "the sample nonce";
+    FOR i := 0 TO 15 DO block[i] := ORD(nonce[i]) END
+  ELSE block[0] := 37H; block[1] := 0FAH; block[2] := 21H; block[3] := 3DH + (draws - 1) MOD 64
+  END;
+  INC(draws)
+RETURN ~broken
+END Fetch;
+END Crypto.Internal.Entropy.

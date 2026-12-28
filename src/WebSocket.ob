@@ -1,0 +1,1067 @@
+(** Whole WebSocket messages over a connected TCP stream, as the server or as the client. Every wait has an end, see Settings.
+    One call at a time uses a Socket, and a call that waits holds up the program. AttachToLoop is for many visitors at once: after it
+    no call waits.
+    A server: TCP.Listen, then for each visitor NextStream, Accept, Receive and SendText in a loop, Close. A client:
+    TCP.Connect, then Connect, and the same loop. There is no encryption: a wss URL is Unsupported. *)
+MODULE WebSocket;
+IMPORT Paces := WebSocket.Internal.Pace, Random := Crypto.Random, S := WebSocket.Internal.Status, R := WebSocket.Reader, W := WebSocket.Writer, H := WebSocket.Handshake,
+       Bytes, M := Bytes.Managed, E := Host.Events, IO, N := Net.Status, TCP := Net.TCP, T := Text, U := Text.UTF8, Time;
+
+CONST
+      (** It worked. *)
+      Ok* = S.Ok;
+      (** An argument is outside of what is allowed. Nothing was done. *)
+      InvalidRange* = S.InvalidRange;
+      (** A message is larger than maxMessage, or the reason for Close exceeds 123 bytes. *)
+      TooLarge* = S.TooLarge;
+      (** The peer broke the rules of WebSocket. The connection has ended. *)
+      ProtocolError* = S.ProtocolError;
+      (** The peer sent a text that is not UTF-8. The connection has ended. *)
+      InvalidText* = S.InvalidText;
+      (** The connection has ended: the peer closed it properly, or this socket is not open. *)
+      Closed* = S.Closed;
+      (** The head of the request or the response is malformed. *)
+      Syntax* = S.Syntax;
+      (** The request does not ask for a WebSocket. *)
+      NotUpgrade* = S.NotUpgrade;
+      (** The client does not speak version 13, the only one in use. *)
+      WrongVersion* = S.WrongVersion;
+      (** The page that wants to connect is not in the list of origins. *)
+      Forbidden* = S.Forbidden;
+      (** The server gave another answer than a WebSocket. See ResponseStatus. *)
+      Refused* = S.Refused;
+      (** The server agreed, but its answer breaks the rules. *)
+      BadReply* = S.BadReply;
+      (** A wss URL: there is no TLS here. *)
+      Unsupported* = S.Unsupported;
+      (** The system gave no random bytes. *)
+      NoRandom* = S.NoRandom;
+      (** The time was over, see Settings. After Receive you may call it again. *)
+      TimedOut* = S.TimedOut;
+      (** The connection broke, and it has ended. *)
+      Lost* = S.Lost;
+      (** This socket is open already, or this stream is in use. *)
+      Busy* = S.Busy;
+      (** The system refused something that is needed to wait. *)
+      Failed* = S.Failed;
+      (** Only after AttachToLoop: no whole message is here yet. Nothing is lost. *)
+      Later* = S.Later;
+      (** Only after AttachToLoop: maxQueued bytes or more wait already for the peer to take them. Nothing was sent. *)
+      QueueFull* = S.QueueFull;
+
+      (** The message is in text. *)
+      Text* = S.Text;
+      (** The message is in data. *)
+      Binary* = S.Binary;
+
+      (** As the list of origins: everyone may connect, also a web page that the person at the browser does not know about. *)
+      AnyOrigin* = H.AnyOrigin;
+      (** In the list of origins: programs that are not browsers may connect. They send no Origin. *)
+      NoOrigin* = H.NoOrigin;
+
+      (** For Close: everything is done. *)
+      Normal* = 1000;
+      (** For Close: the server stops, or the page is left. *)
+      GoingAway* = 1001;
+      (** For Close: the peer did what it may not do here. *)
+      PolicyViolation* = 1008;
+      (** For Close: the server cannot go on. *)
+      InternalError* = 1011;
+      (** CloseCode gives this if the peer closed without a code. It cannot be sent. *)
+      NoCode* = S.NoCode;
+      (** CloseCode gives this if no Close has come. It cannot be sent. *)
+      NoClose* = S.NoClose;
+
+      (** Bytes in one received message, if Settings do not say otherwise. *)
+      DefaultMaxMessage* = 16777216;   (* LIMITS.md#defaults-of-settings *)
+      (** The same after AttachToLoop, where many may send at once. *)
+      DefaultMaxInLoop* = 65536;   (* LIMITS.md#queue-of-a-connection *)
+      (** Milliseconds for the whole handshake, if Settings do not say otherwise. *)
+      DefaultHandshakeMillis* = 10000;
+      (** Milliseconds for one Receive, if Settings do not say otherwise. *)
+      DefaultReceiveMillis* = 60000;
+      (** Milliseconds for one message to pass, or longer if enough moves, if Settings do not say otherwise. *)
+      DefaultTimeoutMillis* = 30000;   (* LIMITS.md#defaults-of-settings *)
+      (** The bytes a second that are enough, if Settings do not say otherwise. *)
+      DefaultLeastRate* = 1024;   (* LIMITS.md#defaults-of-settings *)
+      (** Milliseconds for the peer to answer a Close, if Settings do not say otherwise. *)
+      DefaultCloseMillis* = 5000;
+      (** Bytes that may wait for the peer to take them, if Settings do not say otherwise. *)
+      DefaultMaxQueued* = 65536;   (* LIMITS.md#queue-of-a-connection *)
+      (** For receiveMillis: wait for the next message as long as it takes. For longestMillis: no other end. *)
+      Unlimited* = 9223372036854775807;
+
+      Chunk = 4096;   (* LIMITS.md#blocks-for-copying *)
+      MostRate = 1000000000;      (* so that rate times time fits a number *)   (* LIMITS.md#rate-times-time *)
+      Never = Paces.Never;        (* the rate of a time that ends whatever moves *)
+      Idle = 0; Open = 1; Ended = 2;
+      Closing = 3;                (* only in a loop: our Close waits or is sent, and Advance goes on *)
+      LeastQueue = 1024;          (* LIMITS.md#queue-of-a-connection *)
+      LastLook = 16;              (* blocks in which a send that failed looks for the Close of the peer *)   (* LIMITS.md#last-look *)
+      Turns = 4; Steps = 8;       (* blocks and frames for one call in a loop, and then it is the turn of the others *)   (* LIMITS.md#turns-in-a-loop *)
+      Again = -1;                 (* look at the clocks again *)
+
+TYPE
+  Block = ARRAY Chunk OF BYTE;
+     (** One whole message. If kind is Text, the content is in text, and if it is Binary, in data. The other of the two is
+         empty. *)
+     Message* = RECORD
+       kind*: INTEGER;
+       text*: STRING;
+       data*: BYTES
+     END;
+
+     (** What you may change for one connection. Zero or empty means the default, so an unused variable is ready.
+         protocols has the subprotocols, the best first, separated by spaces. headers is for the client: more lines for its
+         request such as Cookie: a=b, separated by \n. maxMessage is the most bytes in one received message: a larger one ends
+         the connection. After AttachToLoop the default is smaller, DefaultMaxInLoop.
+         handshakeMillis is for the whole handshake. It ends then whatever moves, because it is only a head. closeMillis is for the
+         peer to answer a Close.
+         receiveMillis is how long one Receive waits. It may be Unlimited.
+         timeoutMillis is for each message, from its first byte on, when it is sent and when it comes. A longer one goes on as
+         long as leastRate, in bytes a second, moves in each such time. Only the content counts when it comes. longestMillis
+         ends a message whatever moves. It is Unlimited by default.
+         maxQueued counts only after AttachToLoop. While that many bytes or more wait for the peer, SendText and SendBytes give
+         QueueFull and Receive takes nothing. It is at least 1024, and the last message may go beyond it. *)
+     Settings* = RECORD
+       protocols*: STRING;
+       headers*: STRING;
+       maxMessage*: INTEGER;
+       handshakeMillis*: INTEGER;
+       receiveMillis*: INTEGER;
+       timeoutMillis*: INTEGER;
+       leastRate*: INTEGER;
+       longestMillis*: INTEGER;
+       closeMillis*: INTEGER;
+       maxQueued*: INTEGER
+     END;
+
+     Pace = Paces.Pace;
+
+     (** One connection. AcceptWith, Accept, Attach, ConnectWith or Connect open it, and Close ends it. Do not copy it: both
+         copies would use one stream. After it has ended you may open it again. *)
+     Socket* = RECORD
+       state, role, code: INTEGER;
+       stream: TCP.Stream; events: E.Handle;
+       inLoop: BOOLEAN;                                  (* nothing waits, and events is a copy of what Watch was given *)
+       settings: Settings;
+       reader: R.Reader; writer: W.Writer;
+       early: BYTES; earlyAt: INTEGER;                   (* received before the socket took over *)
+       data: Block; input: Bytes.Range;    (* received and not yet read *)
+       block: Block; filled: INTEGER;      (* the end of the message being received *)
+       message: BYTES;                                   (* and what comes before it *)
+       hasBegun: BOOLEAN; pace: Pace;                    (* a message is on its way, and its time, which runs only in Receive *)
+       away: Time.Instant;                               (* when the last Receive ended *)
+       queue: BYTES; queueAt: INTEGER; queuePace: Pace;  (* in a loop: what the system has not taken yet, and its time *)
+       owesPong: BOOLEAN; ping: BYTES;                   (* one Pong answers all Pings that came together *)
+       isDeaf: BOOLEAN;                                  (* the system has refused a write, see Refuse *)
+       isPaused: BOOLEAN;                                (* the last Receive took nothing, because of the queue *)
+       hasHeard, isShut, hasDue: BOOLEAN;                (* Closing: the peer's Close is here, ours is out, pace is the time left *)
+       interest, token: INTEGER;                         (* what Watch has asked events for, and 0 before it *)
+       head: BYTES; agreed: H.Agreement; reason: STRING; response: INTEGER
+     END;
+
+(* ---- Waiting, reading and writing ---- *)
+
+PROCEDURE SetDue(millis: INTEGER; VAR due: Time.Instant);
+VAR clock: Time.Clock; now: Time.Instant; span: Time.Duration;
+BEGIN
+  Time.Now(clock, now);
+  ASSERT(Time.Milliseconds(millis, span)); ASSERT(Time.Deadline(now, span, due))
+END SetDue;
+
+PROCEDURE Passed(due: Time.Instant): BOOLEAN;
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now)
+RETURN Time.Expired(now, due)
+END Passed;
+
+PROCEDURE Renew(VAR p: Pace);
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now); Paces.RenewAt(p, now)
+END Renew;
+
+PROCEDURE Fix(VAR p: Pace; millis: INTEGER);
+BEGIN p.hasLast := FALSE; p.millis := millis; p.rate := Never; Renew(p)
+END Fix;
+
+(* For the next message to begin. *)
+PROCEDURE SetWait(VAR p: Pace; millis: INTEGER);
+BEGIN
+  IF millis = Unlimited THEN p.hasLast := FALSE; p.millis := Time.MaxWaitMillis; p.rate := 0; Renew(p) ELSE Fix(p, millis) END
+END SetWait;
+
+(* For one message to pass. An end that no clock can count to is none. *)
+PROCEDURE SetPace(VAR p: Pace; settings: Settings);
+VAR clock: Time.Clock; now: Time.Instant; span: Time.Duration;
+BEGIN
+  Time.Now(clock, now); p.hasLast := Time.Milliseconds(settings.longestMillis, span) & Time.Deadline(now, span, p.last);
+  p.millis := settings.timeoutMillis; p.rate := settings.leastRate; Renew(p)
+END SetPace;
+
+(* The time goes on, if need be anew. *)
+PROCEDURE InTime(VAR p: Pace): BOOLEAN;
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now)
+RETURN Paces.InTimeAt(p, now)
+END InTime;
+
+(* The time since then does not count. *)
+PROCEDURE Shift(VAR p: Pace; since: Time.Instant);
+VAR clock: Time.Clock; now, later: Time.Instant; gone: Time.Duration;
+BEGIN
+  Time.Now(clock, now); ASSERT(Time.Elapsed(since, now, gone)); ASSERT(Time.Deadline(p.due, gone, later)); p.due := later;
+  IF p.hasLast THEN p.hasLast := Time.Deadline(p.last, gone, later); p.last := later END
+END Shift;
+
+(* Wait for the one thing that events watches. A wakeup may be spurious: the caller tries again. *)
+PROCEDURE Sleep(VAR events: E.Handle; due: Time.Instant): INTEGER;
+VAR clock: Time.Clock; now: Time.Instant; left: Time.Duration; status, code, key, flags: INTEGER;
+BEGIN
+  Time.Now(clock, now);
+  IF Time.Expired(now, due) THEN status := TimedOut
+  ELSE
+    Time.Remaining(now, due, left);
+    code := N.FromHost(E.Wait(events, Time.WaitMillis(left), key, flags));
+    IF (code = IO.Ok) OR (code = IO.WouldBlock) THEN status := Ok ELSE status := Failed END
+  END
+RETURN status
+END Sleep;
+
+PROCEDURE Await(VAR ws: Socket; interest: INTEGER; VAR pace: Pace): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~InTime(pace) THEN status := TimedOut
+  ELSIF TCP.Watch(ws.events, ws.stream, interest, 1) # IO.Ok THEN status := Failed
+  ELSE
+    status := Sleep(ws.events, pace.due); IF status = TimedOut THEN status := Ok END;   (* the next Await tells *)
+    IF TCP.Unwatch(ws.events, ws.stream) # IO.Ok THEN status := Failed END
+  END
+RETURN status
+END Await;
+
+(* What M.CopyFrom does, three times as fast. *)
+PROCEDURE Cut(src: BYTES; part: Bytes.Range; VAR dst: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO part.count - 1 DO dst[i] := src[part.start + i] END
+END Cut;
+
+(* The system has refused a write: WriteSome gave anything but IO.Ok and IO.WouldBlock. Mostly the peer has hung up or reset the connection, and
+   then nothing more can come from him than what is here. The system may also have a reason of its own, such as a lack of memory for the network,
+   and WriteSome does not tell the two apart. In both cases half a frame may be out, so nothing more is written. What is here is still read, and
+   whoever finds nothing more has Lost at once, see Take: nobody waits for a peer who may be there after all.
+   A write that only takes too long is no refusal. It ends the connection, after a last look, see HearLast. *)
+PROCEDURE Refuse(VAR ws: Socket);
+VAR empty: BYTES;
+BEGIN ws.isDeaf := TRUE; ws.queue := empty; ws.queueAt := 0
+END Refuse;
+
+(* Take what is there into ws.data, which must be used up. Ok or Lost. If the input is empty after Ok, there was nothing yet. *)
+PROCEDURE Take(VAR ws: Socket): INTEGER;
+VAR part: Bytes.Range; status, code, n: INTEGER;
+BEGIN
+  status := Ok; n := 0;
+  IF ws.earlyAt < LEN(ws.early) THEN
+    part.start := ws.earlyAt; part.count := LEN(ws.early) - ws.earlyAt;
+    IF part.count > Chunk THEN part.count := Chunk END;
+    Cut(ws.early, part, ws.data); n := part.count; INC(ws.earlyAt, n)
+  ELSE
+    code := TCP.ReadSome(ws.stream, ws.data, 0, Chunk, n); IF (code # IO.Ok) & (code # IO.WouldBlock) THEN status := Lost END
+  END;
+  IF (n = 0) & ws.isDeaf THEN status := Lost END;
+  ws.input.start := 0; ws.input.count := n
+RETURN status
+END Take;
+
+(* Refill ws.data, which must be used up. Ok, TimedOut, Lost or Failed. *)
+PROCEDURE Fill(VAR ws: Socket; VAR pace: Pace): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Take(ws);
+  WHILE (status = Ok) & (ws.input.count = 0) DO status := Await(ws, TCP.Readable, pace); IF status = Ok THEN status := Take(ws) END END
+RETURN status
+END Fill;
+
+(* Write data[0 .. count), however few bytes the system takes at a time. *)
+PROCEDURE WriteAll(VAR ws: Socket; data: ARRAY OF BYTE; count: INTEGER; VAR pace: Pace): INTEGER;
+VAR at, status, code, n: INTEGER;
+BEGIN
+  at := 0; status := Ok;
+  WHILE (status = Ok) & (at < count) DO
+    code := TCP.WriteSome(ws.stream, data, at, count - at, n);
+    IF code = IO.WouldBlock THEN status := Await(ws, TCP.Writable, pace)
+    ELSIF code = IO.Ok THEN INC(at, n); INC(pace.moved, n)
+    ELSE Refuse(ws); status := Lost
+    END
+  END
+RETURN status
+END WriteAll;
+
+(* Hand over the only reference, so that appending can extend the value in place. *)
+PROCEDURE Surrender(VAR value: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := value; value := empty
+RETURN result
+END Surrender;
+
+(* In a loop: how much waits for the peer. *)
+PROCEDURE Queued(ws: Socket): INTEGER;
+RETURN LEN(ws.queue) - ws.queueAt
+END Queued;
+
+(* In a loop: send what the system takes at once, and queue the rest. *)
+PROCEDURE Put(VAR ws: Socket; data: ARRAY OF BYTE; count: INTEGER): INTEGER;
+VAR rest: Bytes.Range; status, code, n: INTEGER; piece: BYTES;
+BEGIN
+  status := Ok; n := 0;
+  IF Queued(ws) = 0 THEN
+    code := TCP.WriteSome(ws.stream, data, 0, count, n); IF (code # IO.Ok) & (code # IO.WouldBlock) THEN Refuse(ws); status := Lost END;
+    SetPace(ws.queuePace, ws.settings)
+  END;
+  IF (status = Ok) & (n < count) THEN
+    rest.start := n; rest.count := count - n; ASSERT(M.FreezeRange(data, count, rest, piece) = M.Ok); ws.queue := Surrender(ws.queue) + piece
+  END
+RETURN status
+END Put;
+
+(* In a loop: send what waits, as far as the system takes it. Ok, or Lost, also if the peer takes too little in its time. *)
+PROCEDURE Flush(VAR ws: Socket): INTEGER;
+VAR block: ARRAY Chunk OF BYTE; part: Bytes.Range; piece, rest: BYTES; status, code, n, turns: INTEGER; isFull: BOOLEAN;
+BEGIN
+  status := Ok; isFull := FALSE; turns := 0;
+  WHILE (status = Ok) & ~isFull & (Queued(ws) > 0) & (turns < Turns) DO
+    INC(turns);
+    part.start := ws.queueAt; part.count := Queued(ws); IF part.count > Chunk THEN part.count := Chunk END;
+    Cut(ws.queue, part, block); code := TCP.WriteSome(ws.stream, block, 0, part.count, n);
+    IF code = IO.WouldBlock THEN isFull := TRUE ELSIF code = IO.Ok THEN INC(ws.queueAt, n); INC(ws.queuePace.moved, n) ELSE Refuse(ws); status := Lost END
+  END;
+  IF ws.queueAt > Queued(ws) THEN    (* what is gone takes no more room than what waits *)
+    WHILE Queued(ws) > 0 DO
+      part.start := ws.queueAt; part.count := Queued(ws); IF part.count > Chunk THEN part.count := Chunk END;
+      Cut(ws.queue, part, block); ASSERT(M.Freeze(block, part.count, piece) = M.Ok); rest := Surrender(rest) + piece; INC(ws.queueAt, part.count)
+    END;
+    ws.queue := rest; ws.queueAt := 0
+  END;
+  IF (status = Ok) & isFull & ~InTime(ws.queuePace) THEN status := Lost END
+RETURN status
+END Flush;
+
+(* Text.Encode and Text.Decode go character by character, and a text of 1 MiB takes them hundreds of milliseconds. These two go
+   block by block. STOPGAP: this is so in stdlib 1.0.0. Measure again with 1.1.0, and take those of the stdlib if they are as fast. *)
+PROCEDURE Encoded(text: STRING): BYTES;
+VAR block: ARRAY Chunk OF BYTE; i, used: INTEGER; piece, result: BYTES;
+BEGIN
+  FOR i := 0 TO LEN(text) - 1 DO
+    IF text[i] < 80X THEN block[used] := ORD(text[i]); INC(used) ELSE ASSERT(U.Encode(block, used, ORD(text[i])) = U.Ok) END;
+    IF (used > Chunk - 4) OR (i = LEN(text) - 1) THEN ASSERT(M.Freeze(block, used, piece) = M.Ok); result := Surrender(result) + piece; used := 0 END
+  END
+RETURN result
+END Encoded;
+
+PROCEDURE TakeText(VAR value: STRING): STRING;
+VAR result, empty: STRING;
+BEGIN result := value; value := empty
+RETURN result
+END TakeText;
+
+(* data is known to be UTF-8. No character is cut in two. *)
+PROCEDURE Decoded(data: BYTES): STRING;
+VAR block: ARRAY Chunk OF BYTE; next, whole: Bytes.Range; at: INTEGER; result, piece: STRING;
+BEGIN
+  WHILE next.start < LEN(data) DO
+    next.count := LEN(data) - next.start;
+    IF next.count > Chunk THEN next.count := Chunk; WHILE data[next.start + next.count] DIV 64 = 2 DO DEC(next.count) END END;
+    ASSERT(M.CopyFrom(data, next, block, 0)); whole.count := next.count; ASSERT(T.DecodeField(block, whole, piece, at) = 0);
+    result := TakeText(result) + piece; INC(next.start, next.count)
+  END
+RETURN result
+END Decoded;
+
+PROCEDURE WriteText(VAR ws: Socket; text: STRING; VAR pace: Pace): INTEGER;
+VAR data: BYTES; block: ARRAY Chunk OF BYTE; part: Bytes.Range; status: INTEGER;
+BEGIN
+  data := T.Encode(text); part.start := 0; status := Ok;
+  WHILE (status = Ok) & (part.start < LEN(data)) DO
+    part.count := LEN(data) - part.start;
+    IF part.count > Chunk THEN part.count := Chunk END;
+    Cut(data, part, block); status := WriteAll(ws, block, part.count, pace);
+    INC(part.start, part.count)
+  END
+RETURN status
+END WriteText;
+
+(* Write one frame that is a whole message or a control frame. After any failure the stream may hold
+   half a frame, so the caller must end the connection. Only Receive goes on for a while if the system has refused it. *)
+PROCEDURE WriteFrame(VAR ws: Socket; kind: INTEGER; data: BYTES; VAR pace: Pace): INTEGER;
+VAR in, out: ARRAY Chunk OF BYTE; input, room, part: Bytes.Range; key: W.Key; status, step: INTEGER;
+BEGIN
+  status := Ok;
+  IF ws.isDeaf THEN status := Lost
+  ELSIF ws.role = S.Client THEN
+    IF Random.Fill(key) = Random.Ok THEN ASSERT(W.SetKey(ws.writer, key) = W.Ok) ELSE status := NoRandom END
+  END;
+  IF status = Ok THEN
+    ASSERT(W.Start(ws.writer, kind, LEN(data), TRUE) = W.Ok);
+    part.start := 0; input.start := 0; input.count := 0; room.start := 0; room.count := Chunk;
+    REPEAT
+      IF (input.count = 0) & (part.start < LEN(data)) THEN
+        part.count := LEN(data) - part.start;
+        IF part.count > Chunk THEN part.count := Chunk END;
+        Cut(data, part, in);
+        input.start := 0; input.count := part.count; INC(part.start, part.count)
+      END;
+      step := W.Step(ws.writer, in, input, out, room);
+      IF step # W.NeedInput THEN
+        IF ws.inLoop THEN status := Put(ws, out, room.start) ELSE status := WriteAll(ws, out, room.start, pace) END;
+        room.start := 0; room.count := Chunk
+      END
+    UNTIL (step = W.Done) OR (status # Ok)
+  END
+RETURN status
+END WriteFrame;
+
+(* ---- The end of a connection ---- *)
+
+PROCEDURE Release(VAR ws: Socket);
+VAR empty: BYTES; closed: INTEGER;
+BEGIN
+  (* Nothing can be done about a failing close, and the outcome of the connection is already known. *)
+  closed := TCP.Close(ws.stream); IF ~ws.inLoop THEN closed := E.Close(ws.events) END;
+  ws.state := Ended; ws.message := empty; ws.early := empty; ws.queue := empty; ws.queueAt := 0; ws.filled := 0; ws.input.count := 0; ws.interest := 0
+END Release;
+
+(* Say that nothing more will be sent, and read until the peer has closed too. Closing at once, with
+   unread input, would reset the stream and could destroy our last words on their way. *)
+PROCEDURE Linger(VAR ws: Socket; VAR pace: Pace);
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF TCP.ShutdownWrite(ws.stream) # IO.Ok THEN status := Lost END;
+  WHILE status = Ok DO
+    status := Fill(ws, pace);
+    IF (status = Ok) & ~InTime(pace) THEN status := TimedOut END
+  END
+END Linger;
+
+PROCEDURE ClosePayload(code: INTEGER; reason: STRING): BYTES;
+VAR pair: ARRAY 2 OF BYTE; result: BYTES;   (* LIMITS.md#fixed-by-the-standards *)
+BEGIN
+  IF code # NoCode THEN
+    pair[0] := code DIV 256; pair[1] := code MOD 256; result := BYTES(pair) + T.Encode(reason)
+  END
+RETURN result
+END ClosePayload;
+
+(* The reader has just returned a Close frame. *)
+PROCEDURE NoteClose(VAR ws: Socket);
+VAR payload: R.Payload; part: Bytes.Range; at: INTEGER;
+BEGIN
+  ws.code := R.CloseCode(ws.reader); part.start := 2; part.count := R.ReadControl(ws.reader, payload) - 2;   (* LIMITS.md#fixed-by-the-standards *)
+  IF part.count > 0 THEN ASSERT(T.DecodeField(payload, part, ws.reason, at) = 0) END
+END NoteClose;
+
+(* A send has failed or a write took too long, so the connection ends. The peer may have said before why he left: look for his Close in what is here, without waiting. Messages
+   on the way to it are dropped. *)
+PROCEDURE HearLast(VAR ws: Socket);
+VAR part: Bytes.Range; event, blocks: INTEGER; goesOn: BOOLEAN;
+BEGIN
+  Refuse(ws); goesOn := TRUE; blocks := 0;
+  WHILE goesOn DO
+    event := R.Next(ws.reader, ws.data, ws.input, part);
+    IF event = R.NeedInput THEN INC(blocks); goesOn := (blocks <= LastLook) & (Take(ws) = Ok)
+    ELSIF event = R.Control THEN IF R.Kind(ws.reader) = R.Close THEN NoteClose(ws); goesOn := FALSE END
+    ELSE goesOn := (event = R.Data) OR (event = R.EndOfMessage) END
+  END
+END HearLast;
+
+(* In a loop: go on with the closing, as far as it goes without waiting. What still waits is sent first, and our Close last. Then what comes is
+   read and dropped until the peer hangs up: with unread input the system would reset the stream, and the peer might never see our code. *)
+PROCEDURE GoOn(VAR ws: Socket);
+VAR part: Bytes.Range; status, event, turns: INTEGER; needs, isDry: BOOLEAN;
+BEGIN
+  status := Flush(ws); turns := 0; isDry := FALSE;
+  IF (status = Ok) & (Queued(ws) = 0) THEN
+    IF ~ws.hasDue THEN ws.hasDue := TRUE; Fix(ws.pace, ws.settings.closeMillis) END;
+    WHILE (status = Ok) & ~isDry & (turns < Turns) DO
+      needs := ws.hasHeard;
+      IF ~needs THEN
+        event := R.Next(ws.reader, ws.data, ws.input, part);
+        IF event = R.NeedInput THEN needs := TRUE
+        ELSIF event = R.Control THEN IF R.Kind(ws.reader) = R.Close THEN NoteClose(ws); ws.hasHeard := TRUE END
+        ELSIF (event # R.Data) & (event # R.EndOfMessage) THEN ws.hasHeard := TRUE    (* it broke a rule, and we have said good-bye already *)
+        END
+      END;
+      IF ws.hasHeard & ~ws.isShut THEN ws.isShut := TRUE; IF TCP.ShutdownWrite(ws.stream) # IO.Ok THEN status := Lost END END;
+      IF needs & (status = Ok) THEN status := Take(ws); INC(turns); isDry := ws.input.count = 0 END
+    END;
+    IF (status = Ok) & ~InTime(ws.pace) THEN status := TimedOut END
+  END;
+  IF status # Ok THEN IF ~ws.hasHeard THEN HearLast(ws) END; Release(ws) END
+END GoOn;
+
+(* In a loop: our Close waits, or is sent. *)
+PROCEDURE BeginClosing(VAR ws: Socket; hasHeard: BOOLEAN);
+VAR empty: BYTES;
+BEGIN
+  ws.state := Closing; ws.hasHeard := hasHeard; ws.isShut := FALSE; ws.hasDue := FALSE; ws.message := empty; ws.filled := 0; GoOn(ws)
+END BeginClosing;
+
+(* Tell the peer why, as far as it still listens, and end the connection. *)
+PROCEDURE Abandon(VAR ws: Socket; code: INTEGER);
+VAR pace: Pace; status: INTEGER;
+BEGIN
+  Fix(pace, ws.settings.closeMillis); status := WriteFrame(ws, S.Close, ClosePayload(code, ""), pace);
+  IF (status = Ok) & ws.inLoop THEN BeginClosing(ws, TRUE)
+  ELSE
+    IF status = Ok THEN Linger(ws, pace) END;
+    Release(ws)
+  END
+END Abandon;
+
+(* ---- Opening ---- *)
+
+PROCEDURE Default(VAR value: INTEGER; default: INTEGER);
+BEGIN
+  IF value = 0 THEN value := default END
+END Default;
+
+PROCEDURE Complete(given: Settings; VAR full: Settings): BOOLEAN;
+BEGIN
+  full := given;
+  Default(full.maxMessage, DefaultMaxMessage); Default(full.handshakeMillis, DefaultHandshakeMillis);
+  Default(full.receiveMillis, DefaultReceiveMillis); Default(full.timeoutMillis, DefaultTimeoutMillis);
+  Default(full.leastRate, DefaultLeastRate); Default(full.longestMillis, Unlimited); Default(full.closeMillis, DefaultCloseMillis);
+  Default(full.maxQueued, DefaultMaxQueued)
+RETURN (full.maxMessage > 0) & (full.handshakeMillis > 0) & (full.receiveMillis > 0)
+       & (full.timeoutMillis > 0) & (full.closeMillis > 0) & (full.handshakeMillis <= Time.MaxWaitMillis)
+       & ((full.receiveMillis <= Time.MaxWaitMillis) OR (full.receiveMillis = Unlimited)) & (full.timeoutMillis <= Time.MaxWaitMillis)
+       & (full.leastRate > 0) & (full.leastRate <= MostRate) & (full.longestMillis > 0)
+       & (full.closeMillis <= Time.MaxWaitMillis) & (full.maxQueued >= LeastQueue)
+END Complete;
+
+(* It has a stream. *)
+PROCEDURE InUse(ws: Socket): BOOLEAN;
+RETURN (ws.state = Open) OR (ws.state = Closing)
+END InUse;
+
+(* What a connection in a loop waits for. *)
+PROCEDURE Wish(ws: Socket): INTEGER;
+VAR interest: INTEGER;
+BEGIN
+  IF ~InUse(ws) THEN interest := 0 ELSIF Queued(ws) = 0 THEN interest := TCP.Readable
+  ELSIF (ws.state = Closing) OR (Queued(ws) >= ws.settings.maxQueued) THEN interest := TCP.Writable ELSE interest := TCP.Both END
+RETURN interest
+END Wish;
+
+(* Tell the events when the connection waits for something else now, whoever has caused that. FALSE if it has ended. *)
+PROCEDURE KeepWatch(VAR ws: Socket): BOOLEAN;
+VAR interest: INTEGER;
+BEGIN
+  interest := Wish(ws);
+  IF (ws.interest # 0) & (interest # 0) & (interest # ws.interest) THEN
+    IF TCP.Modify(ws.events, ws.stream, interest, ws.token) = IO.Ok THEN ws.interest := interest ELSE Release(ws) END
+  END
+RETURN InUse(ws)
+END KeepWatch;
+
+(* Move the stream into a fresh socket. From here on every failure closes it. *)
+PROCEDURE Start(VAR ws: Socket; VAR stream: TCP.Stream; settings: Settings; role: INTEGER; inLoop: BOOLEAN): INTEGER;
+VAR fresh: Socket; none: TCP.Stream; status, ignored: INTEGER;
+BEGIN
+  ws := fresh; ws.settings := settings; ws.role := role; ws.code := NoClose;
+  ASSERT(R.Open(ws.reader, role, settings.maxMessage, settings.maxMessage) = R.Ok);
+  ASSERT(W.Open(ws.writer, role) = W.Ok);
+  ws.stream := stream; stream := none; status := Ok;
+  ws.inLoop := inLoop; IF ~inLoop THEN IF N.FromHost(E.Create(ws.events)) # IO.Ok THEN status := Failed END END;
+  ignored := TCP.SetNoDelay(ws.stream, TRUE)   (* only a matter of speed *)
+RETURN status
+END Start;
+
+(* Read an HTTP head into ws.head, up to its blank line. What follows stays in ws.data. *)
+PROCEDURE ReadHead(VAR ws: Socket; VAR pace: Pace): INTEGER;
+VAR status, line, last, b: INTEGER; done: BOOLEAN; part: Bytes.Range; piece: BYTES;
+BEGIN
+  status := Ok; done := FALSE; line := 0; last := 0;
+  WHILE (status = Ok) & ~done DO
+    IF ~InTime(pace) THEN status := TimedOut ELSE status := Fill(ws, pace) END;
+    part.start := ws.input.start; part.count := 0;
+    WHILE (status = Ok) & ~done & (ws.input.count > 0) DO
+      b := ws.data[ws.input.start]; INC(ws.input.start); DEC(ws.input.count); INC(part.count);
+      IF b = 10 THEN
+        IF last # 13 THEN status := Syntax END;
+        done := line = 1; line := 0
+      ELSE INC(line)
+      END;
+      last := b;
+      IF (status = Ok) & ~done & (LEN(ws.head) + part.count >= H.MaxHead) THEN status := TooLarge END
+    END;
+    IF part.count > 0 THEN
+      ASSERT(M.FreezeRange(ws.data, Chunk, part, piece) = M.Ok); ws.head := Surrender(ws.head) + piece
+    END
+  END
+RETURN status
+END ReadHead;
+
+(** Accept with settings of your own. *)
+PROCEDURE AcceptWith*(VAR ws: Socket; VAR stream: TCP.Stream; origins: STRING; settings: Settings): INTEGER;
+VAR full: Settings; pace: Pace; status: INTEGER;
+BEGIN
+  IF InUse(ws) THEN status := Busy
+  ELSIF ~Complete(settings, full) OR ~H.ValidPolicy(origins, full.protocols) THEN status := InvalidRange
+  ELSE
+    status := Start(ws, stream, full, S.Server, FALSE); Fix(pace, full.handshakeMillis);
+    IF status = Ok THEN
+      status := ReadHead(ws, pace);
+      IF status = Ok THEN status := H.Answer(ws.head, origins, full.protocols, ws.agreed) END;
+      IF status = Ok THEN
+        status := WriteText(ws, ws.agreed.response, pace)
+      ELSIF (status # TimedOut) & (status # Lost) & (status # Failed) THEN
+        Fix(pace, full.closeMillis);
+        IF WriteText(ws, H.Refusal(status), pace) = Ok THEN Linger(ws, pace) END
+      END
+    END;
+    IF status = Ok THEN ws.state := Open ELSE Release(ws) END
+  END
+RETURN status
+END AcceptWith;
+
+(*! Use this if the port is only for WebSocket. If your own HTTP server has read the request already, use Attach. *)
+(** Take over a connected stream as the server: read the request, and accept or refuse it. origins lists the web pages that
+    may connect, separated by spaces: https://example.com http://localhost:8080. Add NoOrigin for programs that are not
+    browsers, or give AnyOrigin to admit everyone.
+    Nobody else is served while this waits, up to handshakeMillis, for a stranger who says nothing. A server for many visitors
+    uses Handshake.Answer and AttachToLoop instead: examples/many shows it.
+    Ok, and then call Receive, SendText and SendBytes. After InvalidRange and Busy the stream is still yours. Otherwise it now
+    belongs to ws, which has answered and closed it on every failure: Syntax, NotUpgrade, WrongVersion, Forbidden, TooLarge,
+    TimedOut, Lost, Failed. *)
+PROCEDURE Accept*(VAR ws: Socket; VAR stream: TCP.Stream; origins: STRING): INTEGER;
+VAR settings: Settings;
+BEGIN RETURN AcceptWith(ws, stream, origins, settings)
+END Accept;
+
+(* A stream after its handshake. *)
+PROCEDURE Adopt(VAR ws: Socket; VAR stream: TCP.Stream; received: BYTES; settings: Settings; inLoop: BOOLEAN): INTEGER;
+VAR given, full: Settings; status: INTEGER;
+BEGIN
+  given := settings; IF inLoop THEN Default(given.maxMessage, DefaultMaxInLoop) END;
+  IF InUse(ws) THEN status := Busy
+  ELSIF ~Complete(given, full) THEN status := InvalidRange
+  ELSE
+    status := Start(ws, stream, full, S.Server, inLoop); ws.early := received;
+    IF status = Ok THEN ws.state := Open ELSE Release(ws) END
+  END
+RETURN status
+END Adopt;
+
+(** Take over a stream whose handshake your own HTTP server has completed with Handshake.Answer. received holds what you have
+    already read after the head of the request. Target, Protocol and Header know nothing then: ask the agreement. Ok, or after
+    InvalidRange and Busy the stream is still yours. After Failed it is closed. *)
+PROCEDURE Attach*(VAR ws: Socket; VAR stream: TCP.Stream; received: BYTES; settings: Settings): INTEGER;
+BEGIN RETURN Adopt(ws, stream, received, settings, FALSE)
+END Attach;
+
+(*! examples/many is such a loop, whole. *)
+(** As Attach, for one loop that serves many connections: no later call for this socket waits.
+    Receive takes what is there, and gives Later if that is no whole message. SendText, SendBytes and Ping queue what the system does not
+    take. Close, and Receive after an error or a Close of the peer, begin the closing and return at once.
+    Call Watch once, right after this. Then each time that events tell of the connection, and about once a second for every connection, so
+    that its times can end: call Receive, answer, and call Advance. FALSE: forget it. TRUE: if HasMore, do it all again before you wait. *)
+PROCEDURE AttachToLoop*(VAR ws: Socket; VAR stream: TCP.Stream; received: BYTES; settings: Settings): INTEGER;
+BEGIN RETURN Adopt(ws, stream, received, settings, TRUE)
+END AttachToLoop;
+
+(* TCP.Connect may have left the stream half open. *)
+PROCEDURE FinishConnect(VAR ws: Socket; VAR pace: Pace): INTEGER;
+VAR status, code: INTEGER;
+BEGIN
+  status := Ok; code := TCP.Finish(ws.stream);
+  WHILE (status = Ok) & (code = IO.WouldBlock) DO
+    status := Await(ws, TCP.Writable, pace);
+    IF status = Ok THEN code := TCP.Finish(ws.stream) END
+  END;
+  (* Busy: it was connected already, or it has failed, and then the first write will tell. *)
+  IF (status = Ok) & (code # IO.Ok) & (code # IO.Busy) THEN status := Lost END
+RETURN status
+END FinishConnect;
+
+(** Connect with settings of your own. *)
+PROCEDURE ConnectWith*(VAR ws: Socket; VAR stream: TCP.Stream; url: STRING; settings: Settings): INTEGER;
+VAR full: Settings; pace: Pace; nonce: H.Nonce; request: STRING; status, ignored: INTEGER;
+BEGIN
+  IF InUse(ws) THEN status := Busy
+  ELSIF ~Complete(settings, full) THEN status := InvalidRange
+  ELSIF T.StartsWith(T.LowerASCII(url), "wss:") THEN status := Unsupported
+  ELSIF Random.Fill(nonce) # Random.Ok THEN status := NoRandom
+  ELSE status := H.Ask(url, full.protocols, full.headers, nonce, request);
+    IF status # Ok THEN status := InvalidRange
+    ELSE
+      status := Start(ws, stream, full, S.Client, FALSE); Fix(pace, full.handshakeMillis);
+      IF status = Ok THEN status := FinishConnect(ws, pace); IF status = Lost THEN Refuse(ws) END END;
+      IF status = Ok THEN
+        ignored := TCP.SetNoDelay(ws.stream, TRUE); status := WriteText(ws, request, pace)
+      END;
+      (* A server that turns everybody away may have answered already and hung up. Then its answer is here. *)
+      IF (status = Ok) OR ws.isDeaf THEN status := ReadHead(ws, pace) END;
+      IF status = Ok THEN
+        ws.response := H.StatusCode(ws.head); status := H.Check(ws.head, nonce, full.protocols, ws.agreed)
+      END;
+      IF status = Ok THEN ws.state := Open ELSE Release(ws) END
+    END
+  END
+RETURN status
+END ConnectWith;
+
+(** Open the ws:// URL as the client, over a stream on which TCP.Connect returned IO.Ok or IO.WouldBlock. The key and the
+    masks come from the random source of the system.
+    Ok, and then call Receive, SendText and SendBytes. After InvalidRange, Unsupported, NoRandom and Busy the stream is still
+    yours. Otherwise it now belongs to ws, which has closed it on every failure: Refused, BadReply, Syntax, TooLarge,
+    TimedOut, Lost, Failed. ResponseStatus has the code after Refused, also if the server hung up before it had the whole request, as long as its
+    answer is still here. If a server says yes to a request it never had whole, this gives BadReply. *)
+PROCEDURE Connect*(VAR ws: Socket; VAR stream: TCP.Stream; url: STRING): INTEGER;
+VAR settings: Settings;
+BEGIN RETURN ConnectWith(ws, stream, url, settings)
+END Connect;
+
+(** Wait this many milliseconds for the next connection to a listener. Ok, TimedOut, Busy if stream is in use, InvalidRange
+    for the time, or Failed: the system has no room, or somebody hung up before he was let in. Then call it again after a moment. *)
+PROCEDURE NextStream*(VAR listener: TCP.Listener; VAR stream: TCP.Stream; millis: INTEGER): INTEGER;
+VAR events: E.Handle; due: Time.Instant; status, code: INTEGER;
+BEGIN
+  IF (millis < 0) OR (millis > Time.MaxWaitMillis) THEN status := InvalidRange
+  ELSE
+    SetDue(millis, due); status := Ok; code := TCP.Accept(listener, stream);
+    IF code = IO.WouldBlock THEN
+      IF N.FromHost(E.Create(events)) # IO.Ok THEN status := Failed
+      ELSE
+        IF TCP.WatchListener(events, listener, 1) # IO.Ok THEN status := Failed END;
+        WHILE (status = Ok) & (code = IO.WouldBlock) DO
+          status := Sleep(events, due);
+          IF status = Ok THEN code := TCP.Accept(listener, stream) END
+        END;
+        IF (E.Close(events) # 0) & (status = Ok) & (code # IO.Ok) THEN status := Failed END
+      END
+    END;
+    IF status # Ok THEN (* It is known already. *)
+    ELSIF code = IO.Busy THEN status := Busy
+    ELSIF code # IO.Ok THEN status := Failed
+    END
+  END
+RETURN status
+END NextStream;
+
+(* ---- Messages ---- *)
+
+PROCEDURE Gather(VAR ws: Socket; part: Bytes.Range);
+VAR data, block: Block; i, filled: INTEGER;
+BEGIN
+  (* A Socket is mostly on the heap, where every byte of it costs a check. Copies of both arrays are ten times as fast, except for a few bytes. *)
+  IF (part.count < 128) & (ws.filled + part.count < Chunk) THEN    (* LIMITS.md#blocks-for-copying *)
+    FOR i := 0 TO part.count - 1 DO ws.block[ws.filled + i] := ws.data[part.start + i] END; INC(ws.filled, part.count)
+  ELSE
+    data := ws.data; block := ws.block; filled := ws.filled;
+    FOR i := part.start TO part.start + part.count - 1 DO
+      block[filled] := data[i]; INC(filled);
+      IF filled = Chunk THEN ws.message := Surrender(ws.message) + BYTES(block); filled := 0 END
+    END;
+    ws.block := block; ws.filled := filled
+  END
+END Gather;
+
+PROCEDURE Deliver(VAR ws: Socket; VAR message: Message);
+VAR result: Message; tail, data: BYTES;
+BEGIN
+  ASSERT(M.Freeze(ws.block, ws.filled, tail) = M.Ok); data := Surrender(ws.message) + tail; ws.filled := 0;
+  result.kind := R.Kind(ws.reader);
+  IF result.kind = Text THEN result.text := Decoded(data) ELSE result.data := data END;
+  message := result
+END Deliver;
+
+PROCEDURE Pong(VAR ws: Socket): INTEGER;
+VAR payload: R.Payload; data: BYTES; pace: Pace; status: INTEGER;
+BEGIN
+  ASSERT(M.Freeze(payload, R.ReadControl(ws.reader, payload), data) = M.Ok);
+  SetPace(pace, ws.settings); status := Ok;
+  IF ws.inLoop THEN ws.owesPong := TRUE; ws.ping := data ELSE status := WriteFrame(ws, S.Pong, data, pace) END;
+  IF ws.isDeaf THEN status := Ok END    (* he may have said more before he left *)
+RETURN status
+END Pong;
+
+(* In a loop: what Pong has put off. RFC 6455, section 5.5.3, lets the last Ping stand for all. Who sends Pings and does not take the answers gets
+   no more of them, so there is always room for the answer to a message. *)
+PROCEDURE PongAtLast(VAR ws: Socket; hasMessage: BOOLEAN): INTEGER;
+VAR pace: Pace; status: INTEGER;
+BEGIN
+  status := Ok; SetPace(pace, ws.settings); ws.owesPong := FALSE;
+  IF Queued(ws) + 2 + LEN(ws.ping) < ws.settings.maxQueued THEN status := WriteFrame(ws, S.Pong, ws.ping, pace) END;   (* LIMITS.md#fixed-by-the-standards *)
+  (* Refused? With a message in hand, the next Receive goes on: HasMore tells. Else look now whether there is more. *)
+  IF ws.isDeaf THEN IF hasMessage OR (ws.input.count > 0) THEN status := Ok ELSE status := Take(ws) END END
+RETURN status
+END PongAtLast;
+
+(* A failure of the stream or of the random source. Only TimedOut while waiting is harmless. *)
+PROCEDURE Broken(VAR ws: Socket; status: INTEGER): INTEGER;
+VAR result: INTEGER;
+BEGIN
+  result := status;
+  IF status = TimedOut THEN result := Lost END;
+  Release(ws)
+RETURN result
+END Broken;
+
+(* The reader needs more. Ok, TimedOut if the caller has waited long enough, or why the connection is of no more use. What has come
+   already is taken first, however late it is: only a peer that keeps us waiting is slow. *)
+PROCEDURE More(VAR ws: Socket; VAR wait: Pace; VAR tried: BOOLEAN): INTEGER;
+VAR status, came: INTEGER; near: Pace; begins: BOOLEAN;
+BEGIN
+  begins := R.HasBegun(ws.reader) & ~ws.hasBegun; ws.hasBegun := R.HasBegun(ws.reader);
+  (* What came together with its head counts too. *)
+  IF begins THEN came := ws.pace.moved; SetPace(ws.pace, ws.settings); ws.pace.moved := came END;
+  IF ws.inLoop THEN
+    status := Take(ws);
+    IF (status = Ok) & (ws.input.count = 0) THEN IF ws.hasBegun & ~InTime(ws.pace) THEN status := Lost ELSE status := Later END END
+  ELSE REPEAT
+    status := Ok;
+    IF tried THEN
+      IF ws.hasBegun & ~InTime(ws.pace) THEN status := Lost ELSIF ~InTime(wait) THEN status := TimedOut END
+    END;
+    IF status = Ok THEN
+      near := wait; near.rate := Never; IF ws.hasBegun & Time.Expired(near.due, ws.pace.due) THEN near.due := ws.pace.due END;
+      tried := TRUE; status := Fill(ws, near); IF status = TimedOut THEN status := Again END
+    END
+  UNTIL status # Again END
+RETURN status
+END More;
+
+(** Wait for the next whole message. Pings are answered on the way. TimedOut: no whole message has arrived in receiveMillis.
+    Nothing is lost, and you may call again. Lost: the connection broke, or a message that had begun came too slowly. Closed: the
+    peer has closed in the proper way, see CloseCode and CloseReason. After every status except Ok, TimedOut and Later the connection
+    has ended. message is changed only after Ok.
+    If the peer has hung up and nothing can be sent any more, you still get the messages that are here, and then Closed if his Close is among them,
+    else Lost. If he is only too slow to take a Pong or what waits in the queue, it is Lost as after SendText. After AttachToLoop it gives Later instead of TimedOut, and never waits. Call it once
+    and then go on to the others: in a WHILE until Later, somebody who never stops sending keeps you for himself. HasMore tells if there
+    is more. *)
+PROCEDURE Receive*(VAR ws: Socket; VAR message: Message): INTEGER;
+VAR wait: Pace; clock: Time.Clock; part: Bytes.Range; status, event, sent, steps: INTEGER; done, tried: BOOLEAN;
+BEGIN
+  status := Ok; done := ws.state # Open; tried := FALSE; steps := 0;
+  IF done THEN status := Closed
+  ELSIF ws.inLoop THEN
+    status := Flush(ws); IF ws.isDeaf THEN status := Ok END;
+    IF status # Ok THEN done := TRUE; HearLast(ws); status := Broken(ws, status)
+    ELSIF Queued(ws) >= ws.settings.maxQueued THEN done := TRUE; status := Later; ws.isPaused := TRUE
+    ELSIF ws.isPaused THEN ws.isPaused := FALSE; IF ws.hasBegun THEN Renew(ws.pace) END    (* the peer could not send meanwhile *)
+    END
+  ELSE SetWait(wait, ws.settings.receiveMillis); IF ws.hasBegun THEN Shift(ws.pace, ws.away) END
+  END;
+  WHILE ~done DO
+    event := R.Next(ws.reader, ws.data, ws.input, part);
+    IF event = R.Data THEN Gather(ws, part); INC(ws.pace.moved, part.count)
+    ELSIF event = R.EndOfMessage THEN Deliver(ws, message); ws.hasBegun := FALSE; ws.pace.moved := 0; done := TRUE
+    ELSIF event = R.NeedInput THEN
+      status := More(ws, wait, tried); done := status # Ok;
+      IF done & (status # TimedOut) & (status # Later) THEN status := Broken(ws, status) END
+    ELSIF event = R.Control THEN
+      ws.hasBegun := ws.hasBegun & R.HasBegun(ws.reader);
+      IF R.Kind(ws.reader) = R.Ping THEN
+        status := Pong(ws); done := status # Ok;
+        IF done THEN HearLast(ws); status := Broken(ws, status) END
+      ELSIF R.Kind(ws.reader) = R.Close THEN
+        NoteClose(ws); Abandon(ws, ws.code); status := Closed; done := TRUE
+      END
+    ELSE
+      status := event; done := TRUE;
+      IF event = TooLarge THEN sent := 1009 ELSIF event = InvalidText THEN sent := 1007 ELSE sent := 1002 END;
+      Abandon(ws, sent)
+    END;
+    (* While some input is left, HasMore tells of it. *)
+    INC(steps); IF ~done & ws.inLoop & (steps >= Steps) & (ws.input.count > 0) THEN status := Later; done := TRUE END
+  END;
+  IF ws.owesPong & (ws.state = Open) THEN event := PongAtLast(ws, status = Ok); IF event # Ok THEN event := Broken(ws, event); IF status # Ok THEN status := event END END END;
+  Time.Now(clock, ws.away)
+RETURN status
+END Receive;
+
+PROCEDURE Send(VAR ws: Socket; kind: INTEGER; data: BYTES): INTEGER;
+VAR pace: Pace; status: INTEGER;
+BEGIN
+  IF ws.state # Open THEN status := Closed
+  ELSIF ws.inLoop & (Queued(ws) >= ws.settings.maxQueued) THEN status := QueueFull
+  ELSE
+    SetPace(pace, ws.settings); status := WriteFrame(ws, kind, data, pace);
+    IF status # Ok THEN HearLast(ws); status := Broken(ws, status) END;
+    IF ws.inLoop & InUse(ws) THEN IF ~KeepWatch(ws) & (status = Ok) THEN status := Failed END END
+  END
+RETURN status
+END Send;
+
+(** Send one text message. Ok means that the system has taken all of it, not that the peer has read it. After Closed nothing
+    was sent, and after QueueFull neither, but the connection goes on. After every other status the connection has ended, and messages
+    that you have not received yet are dropped. If the peer's Close was still among them, CloseCode and CloseReason tell it.
+    After AttachToLoop, Ok means that it was sent or queued: the events tell when Advance can send the rest. What still waits in the queue when the
+    peer hangs up is lost, also if Receive then gives Closed. Whoever has to know that a message arrived needs an answer from the peer. *)
+PROCEDURE SendText*(VAR ws: Socket; text: STRING): INTEGER;
+BEGIN RETURN Send(ws, S.Text, Encoded(text))
+END SendText;
+
+(** Send one message of bytes. The results are those of SendText, and so is what happens to messages that you have not received yet. *)
+PROCEDURE SendBytes*(VAR ws: Socket; data: BYTES): INTEGER;
+BEGIN RETURN Send(ws, S.Binary, data)
+END SendBytes;
+
+(** Send an empty Ping, to keep an idle connection alive. Receive passes over the answer. The results are those of SendText. *)
+PROCEDURE Ping*(VAR ws: Socket): INTEGER;
+VAR none: BYTES;
+BEGIN RETURN Send(ws, S.Ping, none)
+END Ping;
+
+(** Send a Close with this code and reason, wait for the peer's, and close the stream. Messages that arrive meanwhile are
+    dropped. Ok: the peer has answered or had closed before, or the connection had already ended. InvalidRange: the code may not be sent. TooLarge:
+    the reason exceeds 123 bytes. After these two nothing has changed. After every other status the connection has ended
+    without a proper answer. After AttachToLoop, Ok means that the closing has begun: Advance ends it. *)
+PROCEDURE Close*(VAR ws: Socket; code: INTEGER; reason: STRING): INTEGER;
+VAR pace: Pace; part: Bytes.Range; status, event: INTEGER; done, stays: BOOLEAN;
+BEGIN
+  status := Ok;
+  IF ~S.ValidCode(code) THEN status := InvalidRange
+  ELSIF T.UTF8Length(reason) > S.MaxControl - 2 THEN status := TooLarge
+  ELSIF ws.state = Open THEN
+    Fix(pace, ws.settings.closeMillis); done := FALSE;
+    status := WriteFrame(ws, S.Close, ClosePayload(code, reason), pace);
+    IF status # Ok THEN HearLast(ws); IF ws.code # NoClose THEN status := Ok END; Release(ws)
+    ELSIF ws.inLoop THEN BeginClosing(ws, FALSE); stays := KeepWatch(ws) END;
+    WHILE (ws.state = Open) & (status = Ok) & ~done DO
+      event := R.Next(ws.reader, ws.data, ws.input, part);
+      IF event = R.NeedInput THEN
+        IF ~InTime(pace) THEN status := TimedOut ELSE status := Fill(ws, pace) END
+      ELSIF event = R.Control THEN
+        IF R.Kind(ws.reader) = R.Close THEN NoteClose(ws); done := TRUE END
+      ELSIF (event # R.Data) & (event # R.EndOfMessage) THEN status := event
+      END
+    END;
+    IF ws.state = Open THEN IF done THEN Linger(ws, pace) END; Release(ws) END
+  END
+RETURN status
+END Close;
+
+(* ---- Many connections in one loop ---- *)
+
+(** After AttachToLoop: send what waits, and go on with the closing. TRUE: the connection still needs you. FALSE: it has ended and its
+    stream is closed. That is so when the peer has hung up, has not done so closeMillis after our Close, or does not take what waits
+    at leastRate. Messages that you have not received yet are dropped then. If the peer's Close was still among them, CloseCode tells it. *)
+PROCEDURE Advance*(VAR ws: Socket): BOOLEAN;
+BEGIN
+  IF ws.state = Closing THEN GoOn(ws) ELSIF ws.state = Open THEN IF Flush(ws) # Ok THEN HearLast(ws); Release(ws) END END
+RETURN KeepWatch(ws)
+END Advance;
+
+(** After AttachToLoop: TRUE if bytes are here that were read together with those before them. No event tells of them, so call Receive
+    again before you wait. Also TRUE after the system has refused to send: Receive then gives what is still here, and at last Closed or Lost. *)
+PROCEDURE HasMore*(ws: Socket): BOOLEAN;
+RETURN (ws.state = Open) & (ws.isDeaf OR ((ws.input.count > 0) OR (ws.earlyAt < LEN(ws.early))) & (Queued(ws) < ws.settings.maxQueued))
+END HasMore;
+
+(** After AttachToLoop: what the connection waits for now, for a loop of your own: TCP.Readable, TCP.Writable or TCP.Both, and 0 if it has
+    ended. Keep a copy of the stream from before AttachToLoop to wait with, and never read, write or close it. *)
+PROCEDURE Wants*(ws: Socket): INTEGER;
+BEGIN RETURN Wish(ws)
+END Wants;
+
+(** After AttachToLoop: let events tell with this token when there is something to do. Once is enough: from then on every call for this
+    connection keeps the events up to date, also a SendText that you make while you serve somebody else. Call it again only for another
+    token or other events. Keep events open as long as the connection. Ok, Closed if there is no connection, or Failed, and then the
+    connection has ended. *)
+PROCEDURE Watch*(VAR ws: Socket; VAR events: E.Handle; token: INTEGER): INTEGER;
+VAR status, code, interest: INTEGER;
+BEGIN
+  status := Ok; interest := Wish(ws);
+  IF interest = 0 THEN status := Closed
+  ELSE
+    IF ws.interest # 0 THEN code := TCP.Unwatch(ws.events, ws.stream) END;                                   (* maybe in other events *)
+    code := TCP.Watch(events, ws.stream, interest, token);
+    IF code # IO.Ok THEN code := TCP.Modify(events, ws.stream, interest, token) END;    (* you may have watched the stream before *)
+    IF code = IO.Ok THEN ws.events := events; ws.token := token; ws.interest := interest ELSE status := Failed; Release(ws) END
+  END
+RETURN status
+END Watch;
+
+(* ---- Questions ---- *)
+
+(** Whether messages can still be sent and received. It is not asked of the peer: a connection that broke unseen is noticed by
+    the next call. *)
+PROCEDURE IsOpen*(ws: Socket): BOOLEAN;
+RETURN ws.state = Open
+END IsOpen;
+
+(** The code in the peer's Close: NoCode if it gave none, NoClose if none has been read. When a connection breaks, the system may throw away what
+    was still unread, and his Close with it. *)
+PROCEDURE CloseCode*(ws: Socket): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF ws.state = Idle THEN code := NoClose ELSE code := ws.code END
+RETURN code
+END CloseCode;
+
+(** The words in the peer's Close, empty if there are none. They are foreign text. *)
+PROCEDURE CloseReason*(ws: Socket): STRING;
+RETURN ws.reason
+END CloseReason;
+
+(** The subprotocol that both sides agreed on, empty if there is none. *)
+PROCEDURE Protocol*(ws: Socket): STRING;
+RETURN ws.agreed.protocol
+END Protocol;
+
+(** For a server: the target of the request, such as /chat?room=1, as it was sent and not decoded. *)
+PROCEDURE Target*(ws: Socket): STRING;
+RETURN ws.agreed.target
+END Target;
+
+(** A header field that the peer sent in the handshake, such as Cookie. Fields of one name are joined with a comma. FALSE if
+    it is absent, and then value is unchanged. *)
+PROCEDURE Header*(ws: Socket; name: STRING; VAR value: STRING): BOOLEAN;
+BEGIN RETURN H.Header(ws.head, name, value)
+END Header;
+
+(** For a client: the HTTP code of the server's response, such as 401 after Refused, or 0 if none came. *)
+PROCEDURE ResponseStatus*(ws: Socket): INTEGER;
+RETURN ws.response
+END ResponseStatus;
+
+(** A status in words. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  CASE status OF
+    Ok: text := "The operation succeeded."
+  | InvalidRange: text := "An argument is outside its allowed range."
+  | TooLarge: text := "The data is larger than the limit allows."
+  | ProtocolError: text := "The peer broke the WebSocket protocol."
+  | InvalidText: text := "The peer sent text that is not UTF-8."
+  | Closed: text := "The connection is closed."
+  | S.Truncated: text := "The data ends too early."
+  | S.InvalidState: text := "The call is not allowed now."
+  | S.NeedInput: text := "More input is needed."
+  | S.NeedOutput: text := "More room for output is needed."
+  | S.Done: text := "The frame is complete."
+  | S.Data: text := "A piece of a message has arrived."
+  | S.EndOfMessage: text := "The message is complete."
+  | S.Control: text := "A control frame has arrived."
+  | Syntax: text := "The HTTP head is malformed."
+  | NotUpgrade: text := "The request does not ask for a WebSocket."
+  | WrongVersion: text := "The client does not use WebSocket version 13."
+  | Forbidden: text := "The origin of the request is not allowed."
+  | Refused: text := "The server refused to open a WebSocket."
+  | BadReply: text := "The server's handshake is wrong."
+  | Unsupported: text := "TLS is not supported. Use a ws URL."
+  | NoRandom: text := "The system gave no random bytes."
+  | TimedOut: text := "The time ran out."
+  | Lost: text := "The connection was lost."
+  | Busy: text := "The socket is already in use."
+  | Failed: text := "The system refused a request."
+  | Later: text := "No whole message is here yet."
+  | QueueFull: text := "The peer does not take what waits for it already."
+  ELSE text := "Unknown WebSocket status."
+  END
+RETURN text
+END Describe;
+END WebSocket.

@@ -1,0 +1,187 @@
+MODULE Net.TCP;
+(* FOR TESTS ONLY: a door without a network, together with Host/Events.ob. It opens no socket. The test says who comes: guests, who have a number
+   and say something, and leavers, who hung up before they were let in. The real Accept gives IO.Failed for those, and the same when the system
+   has no file handle or no memory. Nobody can bring that about at will with real sockets. A guest can also take nothing for a while, or the system
+   refuses what is written to him. *)
+IMPORT IP := Net.IP, E := Host.Events, IO, Bytes;
+
+CONST Busy* = IO.Busy;
+      IsDoor* = TRUE;   (* only here: a test that needs this module does not compile with the real one *)
+      Nothing* = 0;     (* the system lacks nothing *)
+      Kept* = 1;        (* no file handle, and who waits keeps his place, as on Linux *)
+      UsedUp* = 2;      (* no file handle, and Accept ends the connection of who is first, as on macOS *)
+      NoMemory* = 3;    (* there are file handles, and Accept fails all the same *)
+      Flickers* = 4;    (* there is a file handle every second time, and never when Accept needs it *)
+      Guests = 100; Longest = 10000;
+
+TYPE Listener* = RECORD isOpen: BOOLEAN END;
+     Stream* = RECORD guest: INTEGER END;
+
+VAR asked*, rests*: INTEGER;      (* calls of Accept, and how often the door was left alone *)
+    host, finish: INTEGER;        (* whom Connect reaches, 0 for nobody, and what Finish gives then *)
+    lack: INTEGER;
+    queue: ARRAY Longest OF INTEGER; first, count: INTEGER;     (* 0 is a leaver *)
+    guests: ARRAY Guests OF RECORD isIn, isGone, isOver: BOOLEAN; says: STRING; at: INTEGER; hears: STRING;
+      isFull, isCut: BOOLEAN; writes, late: INTEGER END;        (* writes that go through before the cut, and those tried after a refusal *)
+
+(* ---- What the test does ---- *)
+
+PROCEDURE Settle(guest: INTEGER);
+BEGIN E.SetReady(guest + 1, 2); IF guests[guest].isOver OR (guests[guest].at < LEN(guests[guest].says)) THEN E.SetReady(guest + 1, 3) END
+END Settle;
+
+PROCEDURE Queue(who: INTEGER);
+BEGIN ASSERT(count < Longest); queue[(first + count) MOD Longest] := who; INC(count); E.SetReady(1, 1)
+END Queue;
+
+PROCEDURE Leave*(many: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO many DO Queue(0) END
+END Leave;
+
+(* This one, above 0, comes to the door with these words. *)
+PROCEDURE Come*(guest: INTEGER; words: STRING);
+BEGIN guests[guest].isIn := FALSE; guests[guest].isGone := FALSE; guests[guest].isOver := FALSE; guests[guest].says := words; guests[guest].at := 0; guests[guest].hears := "";
+  guests[guest].isFull := FALSE; guests[guest].isCut := FALSE; guests[guest].late := 0; Settle(guest); Queue(guest)
+END Come;
+
+(* Connect reaches this one, who has said these words already. Then Finish gives this code. *)
+PROCEDURE Expect*(guest: INTEGER; words: STRING; code: INTEGER);
+BEGIN Come(guest, words); first := (first + 1) MOD Longest; DEC(count); IF count = 0 THEN E.SetReady(1, 0) END; host := guest; finish := code
+END Expect;
+
+(* He takes nothing now. *)
+PROCEDURE Fill*(guest: INTEGER);
+BEGIN guests[guest].isFull := TRUE
+END Fill;
+
+(* After so many writes more the system refuses every one. *)
+PROCEDURE Cut*(guest, writes: INTEGER);
+BEGIN guests[guest].isFull := FALSE; guests[guest].isCut := TRUE; guests[guest].writes := writes
+END Cut;
+
+(* Writes that were tried after the first refusal. *)
+PROCEDURE Late*(guest: INTEGER): INTEGER;
+RETURN guests[guest].late - 1
+END Late;
+
+(* How much of his words nobody has read. *)
+PROCEDURE Unread*(guest: INTEGER): INTEGER;
+RETURN LEN(guests[guest].says) - guests[guest].at
+END Unread;
+
+(* He was let in, and hangs up. *)
+PROCEDURE Hang*(guest: INTEGER);
+BEGIN guests[guest].isOver := TRUE; Settle(guest)
+END Hang;
+
+(* From now on. All counts begin again. *)
+PROCEDURE Lack*(what: INTEGER);
+BEGIN lack := what; E.Lack((what = Kept) OR (what = UsedUp), what = Flickers); asked := 0; rests := 0
+END Lack;
+
+(* He was let in, and the server has not ended it. *)
+PROCEDURE IsIn*(guest: INTEGER): BOOLEAN;
+RETURN guests[guest].isIn & ~guests[guest].isGone
+END IsIn;
+
+PROCEDURE Heard*(guest: INTEGER): STRING;
+RETURN guests[guest].hears
+END Heard;
+
+PROCEDURE Waiting*(): INTEGER;
+RETURN count
+END Waiting;
+
+(* How often the system was asked for a file handle since Lack, and how many of them nobody gave back. *)
+PROCEDURE Probes*(): INTEGER;
+RETURN E.asked
+END Probes;
+
+PROCEDURE Unclosed*(): INTEGER;
+RETURN E.open
+END Unclosed;
+
+(* ---- What Net.TCP does ---- *)
+
+(* IPv4 only. *)
+PROCEDURE Listen*(VAR listener: Listener; local: IP.Endpoint; backlog: INTEGER): INTEGER;
+VAR address: IP.Address; code: INTEGER;
+BEGIN IP.EndpointAddress(local, address); IF listener.isOpen THEN code := Busy ELSIF IP.Family(address) # IP.IPv4 THEN code := IO.Failed ELSE listener.isOpen := TRUE; code := IO.Ok END
+RETURN code
+END Listen;
+
+PROCEDURE ListenShared*(VAR listener: Listener; local: IP.Endpoint; backlog: INTEGER): INTEGER;
+BEGIN RETURN Listen(listener, local, backlog) END ListenShared;
+
+PROCEDURE Port*(VAR listener: Listener; VAR port: INTEGER): INTEGER;
+BEGIN port := 8080 RETURN IO.Ok END Port;
+
+PROCEDURE Accept*(VAR listener: Listener; VAR stream: Stream): INTEGER;
+VAR code, who: INTEGER;
+BEGIN
+  INC(asked);
+  IF count = 0 THEN code := IO.WouldBlock
+  ELSIF (lack # Nothing) & (lack # UsedUp) THEN code := IO.Failed
+  ELSE
+    who := queue[first]; first := (first + 1) MOD Longest; DEC(count); IF count = 0 THEN E.SetReady(1, 0) END;
+    IF (lack = UsedUp) OR (who = 0) THEN code := IO.Failed ELSE code := IO.Ok; stream.guest := who; guests[who].isIn := TRUE END
+  END
+RETURN code
+END Accept;
+
+PROCEDURE CloseListener*(VAR listener: Listener): INTEGER;
+BEGIN listener.isOpen := FALSE RETURN IO.Ok END CloseListener;
+
+(* Only who is expected can be reached from here. *)
+PROCEDURE Connect*(VAR stream: Stream; remote: IP.Endpoint): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF host = 0 THEN code := IO.Failed ELSE code := IO.WouldBlock; stream.guest := host; guests[host].isIn := TRUE; host := 0 END
+RETURN code
+END Connect;
+
+PROCEDURE Finish*(VAR stream: Stream): INTEGER;
+VAR code: INTEGER;
+BEGIN IF stream.guest = 0 THEN code := IO.Failed ELSE code := finish END
+RETURN code
+END Finish;
+
+PROCEDURE SetNoDelay*(VAR stream: Stream; enabled: BOOLEAN): INTEGER;
+BEGIN RETURN IO.Ok END SetNoDelay;
+
+PROCEDURE LocalPort*(VAR stream: Stream; VAR port: INTEGER): INTEGER;
+BEGIN port := 8080 RETURN IO.Ok END LocalPort;
+
+PROCEDURE ReadSome*(VAR stream: Stream; VAR dst: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR code, who: INTEGER;
+BEGIN
+  n := 0; who := stream.guest;
+  IF ~Bytes.ValidRange(LEN(dst), start, count) THEN code := IO.InvalidRange
+  ELSIF who = 0 THEN code := IO.Closed
+  ELSE
+    WHILE (n < count) & (guests[who].at < LEN(guests[who].says)) DO dst[start + n] := ORD(guests[who].says[guests[who].at]); INC(n); INC(guests[who].at) END;
+    Settle(who); IF n > 0 THEN code := IO.Ok ELSIF guests[who].isOver THEN code := IO.End ELSE code := IO.WouldBlock END
+  END
+RETURN code
+END ReadSome;
+
+PROCEDURE WriteSome*(VAR stream: Stream; src: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR code, i: INTEGER;
+BEGIN
+  n := 0;
+  IF ~Bytes.ValidRange(LEN(src), start, count) THEN code := IO.InvalidRange
+  ELSIF stream.guest = 0 THEN code := IO.Closed
+  ELSIF guests[stream.guest].isFull THEN code := IO.WouldBlock
+  ELSIF guests[stream.guest].isCut & (guests[stream.guest].writes = 0) THEN code := IO.Closed; INC(guests[stream.guest].late)
+  ELSE DEC(guests[stream.guest].writes); FOR i := 0 TO count - 1 DO guests[stream.guest].hears := guests[stream.guest].hears + STR(CHR(src[start + i])) END; n := count; code := IO.Ok END
+RETURN code
+END WriteSome;
+
+PROCEDURE ShutdownWrite*(VAR stream: Stream): INTEGER;
+BEGIN RETURN IO.Ok END ShutdownWrite;
+
+PROCEDURE Close*(VAR stream: Stream): INTEGER;
+BEGIN IF stream.guest # 0 THEN guests[stream.guest].isGone := TRUE; E.SetReady(stream.guest + 1, 0); stream.guest := 0 END RETURN IO.Ok END Close;
+
+END Net.TCP.

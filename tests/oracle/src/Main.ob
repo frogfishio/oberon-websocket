@@ -1,0 +1,246 @@
+MODULE Main;
+(* Write one of the two generated modules of the tests to standard output:
+     oracle frames       tests/frames/src/Fixtures.ob
+     oracle handshake    tests/handshake/src/Keys.ob
+   It writes seeded sessions, damages some of them, reads them with the reader in Wire, which
+   shares nothing with WebSocket, and records what a correct reader must report. *)
+IMPORT W := Wire, T := Twister, Accept, P := Process, C := IO.Console, Text;
+
+CONST
+  MaxFrames = 64;
+  Begin = """
+TYPE Data* = ARRAY Size OF BYTE;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c >= 97 THEN n := c - 87 ELSE n := c - 48 END
+RETURN n
+END Digit;
+
+PROCEDURE Hex*(text: ARRAY OF BYTE; VAR data: Data; VAR n: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  n := LEN(text) DIV 2;
+  FOR i := 0 TO n - 1 DO data[i] := Digit(text[2 * i]) * 16 + Digit(text[2 * i + 1]) END
+END Hex;
+
+(* The role that reads, the bytes it receives, and what it must report: each complete message and
+   control frame as kind, two bytes of length and payload, then the final status. *)
+PROCEDURE Session*(i: INTEGER; VAR role: INTEGER; VAR wire: Data; VAR n: INTEGER;
+                   VAR want: Data; VAR m: INTEGER);
+BEGIN
+  CASE i OF
+"""::raw;
+  Middle = """
+(* The first bytes of one masked frame: its header and up to eight bytes of payload. The payload is
+   byte i = (7 * i + 3) MOD 256. *)
+PROCEDURE Head*(i: INTEGER; VAR length: INTEGER; VAR key, want: Data; VAR m: INTEGER);
+VAR n: INTEGER;
+BEGIN
+  CASE i OF
+"""::raw;
+
+TYPE Frames = RECORD n: INTEGER; at: ARRAY MaxFrames OF W.Data END;
+
+VAR rnd: T.State; letter: ARRAY 12 OF INTEGER;    (* characters as their UTF-8 bytes *)
+
+PROCEDURE Line(s: STRING);
+BEGIN ASSERT(C.PrintLine(s) = 0)
+END Line;
+
+PROCEDURE Pick(count: INTEGER): INTEGER;
+BEGIN RETURN T.Range(rnd, 0, count)
+END Pick;
+
+PROCEDURE RandomBytes(count: INTEGER; VAR d: W.Data);
+VAR i, word: INTEGER;
+BEGIN d.n := 0; FOR i := 0 TO count - 1 DO W.Put(d, T.NextByte(rnd, i, count - i, word)) END
+END RandomBytes;
+
+(* Add so many characters at the edges of UTF-8's ranges. *)
+PROCEDURE AddText(count: INTEGER; VAR d: W.Data);
+VAR i, c, size: INTEGER;
+BEGIN
+  FOR i := 1 TO count DO
+    c := letter[Pick(12)]; size := 1; WHILE ASR(c, 8 * size) > 0 DO INC(size) END; W.PutNumber(d, c, size)
+  END
+END AddText;
+
+PROCEDURE NewKey(role: INTEGER; VAR key: W.Key);
+VAR i: INTEGER;
+BEGIN key.used := role = W.Server; IF key.used THEN FOR i := 0 TO 3 DO key.at[i] := Pick(256) END END
+END NewKey;
+
+PROCEDURE Add(VAR s: Frames; opcode: INTEGER; data: W.Data; start, stop: INTEGER; final: BOOLEAN; role: INTEGER);
+VAR key: W.Key;
+BEGIN NewKey(role, key); W.Frame(opcode, data, start, stop, final, key, s.at[s.n]); INC(s.n)
+END Add;
+
+(* Sometimes a Ping or a Pong. *)
+PROCEDURE Control(VAR s: Frames; role: INTEGER);
+VAR opcode, k: INTEGER; data: W.Data;
+BEGIN
+  IF T.Fraction(rnd) < 0.4 THEN
+    opcode := 9 + Pick(2); k := Pick(4);
+    CASE k OF 0: k := 0 | 1: k := 1 | 2: k := 4 | 3: k := 12 END;
+    RandomBytes(k, data); Add(s, opcode, data, 0, data.n, TRUE, role)
+  END
+END Control;
+
+(* A few messages, cut into fragments anywhere, with control frames between them. *)
+PROCEDURE Session(VAR s: Frames; role: INTEGER);
+VAR m, messages, kind, k, i, j, cuts, x: INTEGER; data, none: W.Data; edge: ARRAY 6 OF INTEGER;
+BEGIN
+  s.n := 0; messages := T.Range(rnd, 1, 4);
+  FOR m := 1 TO messages DO
+    kind := 1; IF Pick(3) = 2 THEN kind := 2 END; data.n := 0;
+    IF kind = 1 THEN k := Pick(4); CASE k OF 0: k := 0 | 1: k := 1 | 2: k := 5 | 3: k := 20 END; AddText(k, data)
+    ELSE k := Pick(3); CASE k OF 0: k := 0 | 1: k := 1 | 2: k := 30 END; RandomBytes(k, data)
+    END;
+    cuts := Pick(4); edge[0] := 0;
+    FOR i := 1 TO cuts DO
+      x := Pick(data.n + 1); j := i;
+      WHILE (j > 1) & (edge[j - 1] > x) DO edge[j] := edge[j - 1]; DEC(j) END;
+      edge[j] := x
+    END;
+    edge[cuts + 1] := data.n;
+    FOR i := 0 TO cuts DO
+      Control(s, role); IF i > 0 THEN kind := 0 END;
+      Add(s, kind, data, edge[i], edge[i + 1], i = cuts, role)
+    END
+  END;
+  Control(s, role);
+  IF T.Fraction(rnd) < 0.8 THEN
+    k := Pick(6); CASE k OF 0: k := 1000 | 1: k := 1001 | 2: k := 1011 | 3: k := 1014 | 4: k := 3000 | 5: k := 4999 END;
+    data.n := 0; W.PutNumber(data, k, 2); AddText(3, data);
+    IF Pick(2) = 0 THEN data := none END;
+    Add(s, 8, data, 0, data.n, TRUE, role)
+  END
+END Session;
+
+PROCEDURE Flip(VAR x: INTEGER);
+BEGIN x := ORD(BITS(x) / BITS(LSL(1, Pick(8))))
+END Flip;
+
+(* Flip a bit, cut the stream off, or put three stray bytes into it. *)
+PROCEDURE Damage(VAR s: Frames);
+VAR how, j, k: INTEGER;
+BEGIN
+  how := Pick(5); j := Pick(s.n);
+  CASE how OF
+    0: Flip(s.at[j].at[0])
+  | 1: Flip(s.at[j].at[1])
+  | 2: k := Pick(s.at[j].n); Flip(s.at[j].at[k])
+  | 3: s.at[j].n := Pick(s.at[j].n); s.n := j + 1
+  | 4: j := Pick(s.n); FOR k := s.n TO j + 1 BY -1 DO s.at[k] := s.at[k - 1] END; INC(s.n); RandomBytes(3, s.at[j])
+  END
+END Damage;
+
+PROCEDURE Hex(d: W.Data): STRING;
+CONST Digits = "0123456789abcdef";
+VAR i: INTEGER; s: STRING;
+BEGIN
+  s := "Hex(\""; FOR i := 0 TO d.n - 1 DO s := s + STR(Digits[d.at[i] DIV 16]) + STR(Digits[d.at[i] MOD 16]) END
+RETURN s + "\"::bytes, "
+END Hex;
+
+(* The start of choice i of a CASE. *)
+PROCEDURE Choice(i: INTEGER): STRING;
+VAR s: STRING;
+BEGIN s := "  | "; IF i = 0 THEN s := "    " END
+RETURN s + Text.FromInt(i) + ": "
+END Choice;
+
+PROCEDURE PutSession(i, role: INTEGER; s: Frames);
+VAR wire, want: W.Data; k: INTEGER;
+BEGIN
+  FOR k := 0 TO s.n - 1 DO W.Append(wire, s.at[k]) END;
+  W.Read(wire, role, want); ASSERT((wire.n <= 2048) & (want.n <= 2048));
+  Line(Choice(i) + "role := " + Text.FromInt(role) + "; " + Hex(wire) + "wire, n);");
+  Line("      " + Hex(want) + "want, m)")
+END PutSession;
+
+(* A masked message of zeros in one frame, or in two if more > 0. *)
+PROCEDURE PutLong(i, size, more: INTEGER);
+VAR s: Frames; key: W.Key; zeros: W.Data; k: INTEGER;
+BEGIN
+  key.used := TRUE; FOR k := 0 TO 3 DO key.at[k] := k + 1 END; s.n := 1;
+  W.Frame(2, zeros, 0, size, more = 0, key, s.at[0]);
+  IF more > 0 THEN W.Frame(0, zeros, 0, more, TRUE, key, s.at[1]); s.n := 2 END;
+  PutSession(i, W.Server, s)
+END PutLong;
+
+(* The first bytes of a long frame. *)
+PROCEDURE PutHead(i, length: INTEGER);
+VAR key: W.Key; bytes, head: W.Data; k: INTEGER;
+BEGIN
+  RandomBytes(4, bytes); key.used := TRUE; FOR k := 0 TO 3 DO key.at[k] := bytes.at[k] END;
+  W.Head(2, length, TRUE, key, head);
+  FOR k := 0 TO 7 DO IF k < length THEN W.Put(head, W.Sent(7 * k + 3, k, key)) END END;
+  Line(Choice(i) + "length := " + Text.FromInt(length) + "; " + Hex(bytes) + "key, n); " + Hex(head) + "want, m)")
+END PutHead;
+
+PROCEDURE PutFixtures;
+VAR i, role: INTEGER; s: Frames;
+BEGIN
+  Line("MODULE Fixtures;"); Line("(* Made by tests/oracle, a separate implementation. Do not edit. *)"); Line("");
+  Line("CONST Count* = 164; MaxFrame* = " + Text.FromInt(W.MaxFrame) + "; MaxMessage* = " + Text.FromInt(W.MaxMessage) + ";");
+  Line("      Heads* = 9; Size* = 2048;"); Line(""); Line(Begin);
+  T.Seed(rnd, 6455);
+  FOR i := 0 TO 159 DO
+    role := W.Server; IF ODD(i) THEN role := W.Client END;
+    Session(s, role); IF i MOD 4 >= 2 THEN Damage(s) END; PutSession(i, role, s)
+  END;
+  (* Exactly at the limits, and one over. *)
+  PutLong(160, 300, 0); PutLong(161, 301, 0); PutLong(162, 300, 200); PutLong(163, 300, 201);
+  Line("  END"); Line("END Session;"); Line(""); Line(Middle);
+  T.Seed(rnd, 1);
+  PutHead(0, 0); PutHead(1, 1); PutHead(2, 125); PutHead(3, 126); PutHead(4, 127); PutHead(5, 255);
+  PutHead(6, 65535); PutHead(7, 65536); PutHead(8, 70000);
+  Line("  END"); Line("END Head;"); Line("END Fixtures.")
+END PutFixtures;
+
+PROCEDURE PutKeys;
+VAR i: INTEGER; d: W.Data; key: STRING;
+BEGIN
+  Line("MODULE Keys;"); Line("(* Made by tests/oracle. Do not edit. *)"); Line("");
+  Line("CONST Count* = 12;"); Line(""); Line("PROCEDURE Pair*(i: INTEGER; VAR key, accept: STRING);"); Line("BEGIN"); Line("  CASE i OF");
+  T.Seed(rnd, 2);
+  FOR i := 0 TO 11 DO
+    RandomBytes(16, d); key := Accept.Base64(d.at, 16);
+    Line(Choice(i) + "key := \"" + key + "\"; accept := \"" + Accept.Of(key) + "\"")
+  END;
+  Line("  END"); Line("END Pair;"); Line("END Keys.")
+END PutKeys;
+
+(* The oracle itself against the examples of RFC 6455, sections 1.3 and 5.7. *)
+PROCEDURE CheckExamples;
+VAR key, none: W.Key; hello, wire, more, log: W.Data; i: INTEGER;
+
+  PROCEDURE SaysHello(log: W.Data): BOOLEAN;
+  BEGIN RETURN (log.n = 9) & (log.at[0] = 1) & (log.at[1] = 0) & (log.at[2] = 5) & (log.at[3] = ORD("H")) & (log.at[4] = ORD("e"))
+    & (log.at[5] = ORD("l")) & (log.at[6] = ORD("l")) & (log.at[7] = ORD("o")) & (log.at[8] = W.Truncated)
+  END SaysHello;
+
+BEGIN
+  ASSERT(Accept.Of("dGhlIHNhbXBsZSBub25jZQ==") = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+  W.PutNumber(hello, 48656C6C6FH, 5);
+  key.used := TRUE; key.at[0] := 37H; key.at[1] := 0FAH; key.at[2] := 21H; key.at[3] := 3DH;
+  W.Frame(1, hello, 0, 5, TRUE, key, wire); ASSERT(Hex(wire) = "Hex(\"818537fa213d7f9f4d5158\"::bytes, ");
+  W.Read(wire, W.Server, log); ASSERT(SaysHello(log));
+  W.Frame(1, hello, 0, 3, FALSE, none, wire); W.Frame(0, hello, 3, 5, TRUE, none, more); W.Append(wire, more);
+  ASSERT(Hex(wire) = "Hex(\"010348656c80026c6f\"::bytes, ");
+  W.Read(wire, W.Client, log); ASSERT(SaysHello(log))
+END CheckExamples;
+
+PROCEDURE main(): INTEGER;
+VAR name: STRING;
+BEGIN
+  letter[0] := 61H; letter[1] := 7AH; letter[2] := 20H; letter[3] := 0; letter[4] := 0C3A9H; letter[5] := 0DFBFH;
+  letter[6] := 0E0A080H; letter[7] := 0ED9FBFH; letter[8] := 0EE8080H; letter[9] := 0EFBFBFH;
+  letter[10] := 0F0908080H; letter[11] := 0F48FBFBFH;
+  CheckExamples; ASSERT(P.Argument(0, name) = P.Ok);
+  IF name = "frames" THEN PutFixtures ELSE ASSERT(name = "handshake"); PutKeys END
+RETURN 0
+END main;
+END Main.

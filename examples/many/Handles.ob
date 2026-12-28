@@ -1,0 +1,50 @@
+MODULE Main;
+(* The example in a process that may have few file handles, see handles.sh. A visitor waits at the door while none is left: the loop must not
+   turn without rest meanwhile, and when there are handles again he, or whoever comes next, is served. *)
+IMPORT Loop, IP := Net.IP, TCP := Net.TCP, WebSocket, IO, Text, Time;
+
+CONST
+  Most = 1000;
+  Hello = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+VAR server: Loop.Server; held: ARRAY Most OF TCP.Listener; here: IP.Endpoint; count, turns, i: INTEGER; clock: Time.Clock; begun: Time.Instant; answered: BOOLEAN;
+
+PROCEDURE Start;
+BEGIN Time.Now(clock, begun)
+END Start;
+
+PROCEDURE Millis(): INTEGER;
+VAR took: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, begun, took))
+RETURN Time.InMilliseconds(took)
+END Millis;
+
+PROCEDURE Knock(VAR stream: TCP.Stream);
+VAR there: IP.Endpoint; code, i, sent: INTEGER; data: ARRAY 200 OF BYTE;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + Text.FromInt(Loop.Port(server)), there)); code := TCP.Connect(stream, there); WHILE code = IO.WouldBlock DO code := TCP.Finish(stream) END; ASSERT(code = IO.Ok);
+  FOR i := 0 TO LEN(Hello) - 1 DO data[i] := ORD(Hello[i]) END; ASSERT(TCP.WriteSome(stream, data, 0, LEN(Hello), sent) = IO.Ok); ASSERT(sent = LEN(Hello))
+END Knock;
+
+(* Whether the server lets this one in. *)
+PROCEDURE IsServed(VAR stream: TCP.Stream): BOOLEAN;
+VAR data: ARRAY 200 OF BYTE; code, n: INTEGER;
+BEGIN
+  Start; REPEAT ASSERT(Loop.Turn(server, 10)); code := TCP.ReadSome(stream, data, 0, LEN(data), n) UNTIL (code # IO.WouldBlock) OR (Millis() > 5000)
+RETURN (code = IO.Ok) & (n > 12) & (data[9] = 49) & (data[10] = 48) & (data[11] = 49)     (* 101 *)
+END IsServed;
+
+PROCEDURE main(): INTEGER;
+VAR stream, next: TCP.Stream; ignored: INTEGER;
+BEGIN
+  ASSERT(Loop.Open(server, 0, WebSocket.NoOrigin)); Knock(stream);
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); WHILE TCP.Listen(held[count], here, 1) = IO.Ok DO INC(count) END;
+  Start; REPEAT ASSERT(Loop.Turn(server, 1000)); INC(turns) UNTIL Millis() >= 2000;
+  ASSERT(turns < 100);  (* it rests *)
+  FOR i := 0 TO count - 1 DO ASSERT(TCP.CloseListener(held[i]) = IO.Ok) END;
+  (* Linux keeps whoever waits. macOS ends that connection, and the visitor has to come again. *)
+  answered := IsServed(stream); ignored := TCP.Close(stream); IF ~answered THEN Knock(stream); ASSERT(IsServed(stream)) END;  (* he is let in *)
+  Knock(next); ASSERT(IsServed(next))
+RETURN 0
+END main;
+END Main.

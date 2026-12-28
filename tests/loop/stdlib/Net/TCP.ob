@@ -1,0 +1,130 @@
+MODULE Net.TCP;
+(* FOR TESTS ONLY: the modules of stdlib 1.0.0, where the system keeps at most Most bytes for a connection whose other end is in this program
+   too. A real one keeps whatever it can for somebody who does not read, on Linux up to 38 MB for each, and every program on the computer
+   needs that memory. A connection without room is as with the system: WriteSome gives IO.WouldBlock, and the events are silent until the
+   other end reads or closes.
+
+   The other end is found by the order: whoever connects first is accepted first. So a program has one door for them all, and lets in
+   everyone who came. An end in another program is never seen to read: a connection to it gets no more than Most bytes in all. *)
+IMPORT IP := Net.IP, N := Host.Net, E := Host.Events, IO, Bytes, S := Net.Status;
+
+CONST Busy* = IO.Busy;
+      StandIn* = TRUE;   (* only here: a test that needs this module does not compile with the real one *)
+      Most = 262144; Pairs = 1000;   (* bytes, and connections of one program *)
+
+TYPE Listener* = RECORD handle: N.Handle END;
+     Stream* = RECORD handle: N.Handle; pair: INTEGER; isServer: BOOLEAN END;   (* pair: 0 stands for none *)
+
+(* The end that was accepted, of each pair. *)
+VAR dialed, accepted: INTEGER;
+    ends: ARRAY Pairs OF RECORD
+      held: INTEGER;                            (* bytes that are written and not read *)
+      isGone: BOOLEAN;                          (* the other end is closed: the system says what follows *)
+      handle: N.Handle; events: E.Handle;
+      wanted, watched, token: INTEGER           (* what the program waits for, and what of it the system is asked for *)
+    END;
+
+PROCEDURE IsFull(pair: INTEGER): BOOLEAN;
+RETURN ~ends[pair].isGone & (ends[pair].held >= Most)
+END IsFull;
+
+(* Without room nobody waits for it at the system, which has some. 2 is Writable. *)
+PROCEDURE Settle(pair: INTEGER): INTEGER;
+VAR interest, code: INTEGER;
+BEGIN
+  interest := ends[pair].wanted; IF (interest >= 2) & IsFull(pair) THEN DEC(interest, 2) END;
+  IF interest # ends[pair].watched THEN
+    IF interest = 0 THEN code := E.Remove(ends[pair].events, ends[pair].handle)
+    ELSIF ends[pair].watched = 0 THEN code := E.Add(ends[pair].events, ends[pair].handle, interest, ends[pair].token)
+    ELSE code := E.Modify(ends[pair].events, ends[pair].handle, interest, ends[pair].token) END;
+    ends[pair].watched := interest
+  END
+RETURN S.FromHost(code)
+END Settle;
+
+PROCEDURE Accepted(VAR stream: Stream);
+BEGIN INC(accepted); ASSERT(accepted < Pairs); stream.pair := accepted; stream.isServer := TRUE; ends[accepted].handle := stream.handle
+END Accepted;
+
+PROCEDURE Listen*(VAR listener: Listener; local: IP.Endpoint; backlog: INTEGER): INTEGER;
+BEGIN RETURN S.FromHost(N.Listen(listener.handle, IP.FormatEndpoint(local), backlog)) END Listen;
+
+(* Each process owns a separate listener and accept queue. *)
+PROCEDURE ListenShared*(VAR listener: Listener; local: IP.Endpoint; backlog: INTEGER): INTEGER;
+BEGIN RETURN S.FromHost(N.ListenShared(listener.handle, IP.FormatEndpoint(local), backlog)) END ListenShared;
+
+PROCEDURE Port*(VAR listener: Listener; VAR port: INTEGER): INTEGER;
+BEGIN RETURN S.FromHost(N.Port(listener.handle, port)) END Port;
+
+PROCEDURE Accept*(VAR listener: Listener; VAR stream: Stream): INTEGER;
+VAR code: INTEGER;
+BEGIN code := S.FromHost(N.Accept(stream.handle, listener.handle)); IF code = IO.Ok THEN Accepted(stream) END
+RETURN code
+END Accept;
+
+PROCEDURE CloseListener*(VAR listener: Listener): INTEGER;
+BEGIN RETURN S.FromHost(N.Close(listener.handle)) END CloseListener;
+
+(* WouldBlock owns a pending stream. Wait for writability before Finish. *)
+PROCEDURE Connect*(VAR stream: Stream; remote: IP.Endpoint): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := S.FromHost(N.Connect(stream.handle, IP.FormatEndpoint(remote)));
+  IF (code = IO.Ok) OR (code = IO.WouldBlock) THEN INC(dialed); ASSERT(dialed < Pairs); stream.pair := dialed; stream.isServer := FALSE END
+RETURN code
+END Connect;
+
+PROCEDURE Finish*(VAR stream: Stream): INTEGER;
+BEGIN RETURN S.FromHost(N.Finish(stream.handle)) END Finish;
+
+PROCEDURE SetNoDelay*(VAR stream: Stream; enabled: BOOLEAN): INTEGER;
+BEGIN RETURN S.FromHost(N.SetNoDelay(stream.handle, enabled)) END SetNoDelay;
+
+PROCEDURE LocalPort*(VAR stream: Stream; VAR port: INTEGER): INTEGER;
+BEGIN RETURN S.FromHost(N.Port(stream.handle, port)) END LocalPort;
+
+PROCEDURE ReadSome*(VAR stream: Stream; VAR dst: ARRAY OF BYTE;
+                    start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  n := 0;
+  IF Bytes.ValidRange(LEN(dst), start, count) THEN
+    code := N.ReadSome(stream.handle, dst, start, count, n); IF (stream.pair # 0) & ~stream.isServer THEN DEC(ends[stream.pair].held, n); ASSERT(Settle(stream.pair) = IO.Ok) END;
+    code := S.Transfer(code, count, TRUE, n)
+  ELSE code := IO.InvalidRange
+  END;
+  RETURN code
+END ReadSome;
+
+PROCEDURE WriteSome*(VAR stream: Stream; src: ARRAY OF BYTE;
+                     start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR code: INTEGER; isFull: BOOLEAN;
+BEGIN
+  n := 0;
+  IF Bytes.ValidRange(LEN(src), start, count) THEN
+    IF stream.isServer & ~ends[stream.pair].isGone & (count > Most - ends[stream.pair].held) THEN count := Most - ends[stream.pair].held; isFull := count = 0 END;
+    IF isFull THEN code := IO.WouldBlock
+    ELSE
+      code := N.WriteSome(stream.handle, src, start, count, n); code := S.Transfer(code, count, FALSE, n);
+      IF stream.isServer THEN INC(ends[stream.pair].held, n); ASSERT(Settle(stream.pair) = IO.Ok) END
+    END
+  ELSE code := IO.InvalidRange
+  END;
+  RETURN code
+END WriteSome;
+
+PROCEDURE ShutdownWrite*(VAR stream: Stream): INTEGER;
+BEGIN RETURN S.FromHost(N.ShutdownWrite(stream.handle)) END ShutdownWrite;
+
+PROCEDURE Close*(VAR stream: Stream): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := S.FromHost(N.Close(stream.handle));
+  IF stream.pair # 0 THEN
+    IF stream.isServer THEN ends[stream.pair].wanted := 0; ends[stream.pair].watched := 0 ELSE ends[stream.pair].isGone := TRUE; ASSERT(Settle(stream.pair) = IO.Ok) END;
+    stream.pair := 0; stream.isServer := FALSE
+  END
+RETURN code
+END Close;
+
+END Net.TCP.

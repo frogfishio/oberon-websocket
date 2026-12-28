@@ -1,0 +1,143 @@
+MODULE Main;
+(* Strangers of every kind stay connected and do what they should not. A visitor who comes meanwhile is answered within a second, and the
+   strangers have to go after their time. A server that waits for one of them needs two seconds at least. The program starts itself again as
+   the strangers and the visitor. With the stand-in for Net.TCP in tests/loop/stdlib: the system would hold megabytes for each stranger who
+   does not read. *)
+IMPORT Loop, WebSocket, IP := Net.IP, TCP := Net.TCP, Children := Process.Children, Process, IO, Text, Time;
+
+CONST Needed = TCP.StandIn;   (* no StandIn? This test needs the module Net.TCP from tests/loop/stdlib, see README, Running the tests *)
+      Strangers = 40; Soon = 1000; Never = 1000000;
+
+TYPE Crowd = ARRAY Strangers OF TCP.Stream;
+
+VAR server: Loop.Server; crowd: Crowd; block: ARRAY 65536 OF BYTE;
+
+PROCEDURE Call(VAR stream: TCP.Stream; port: STRING; words: STRING);
+VAR there: IP.Endpoint; data: ARRAY 300 OF BYTE; i, code, sent: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, there)); code := TCP.Connect(stream, there); WHILE (code = IO.WouldBlock) DO code := TCP.Finish(stream) END;
+  FOR i := 0 TO LEN(words) - 1 DO data[i] := ORD(words[i]) END;
+  IF LEN(words) > 0 THEN ASSERT(TCP.WriteSome(stream, data, 0, LEN(words), sent) = IO.Ok); ASSERT(sent = LEN(words)) END
+END Call;
+
+PROCEDURE HasEnded(VAR stream: TCP.Stream): BOOLEAN;
+VAR data: ARRAY 100 OF BYTE; code, n: INTEGER;
+BEGIN code := TCP.ReadSome(stream, data, 0, 100, n)
+RETURN code # IO.WouldBlock
+END HasEnded;
+
+(* The strangers after their handshake. *)
+PROCEDURE Gather(port: STRING);
+VAR i, n, code: INTEGER; last: BYTE;
+BEGIN
+  FOR i := 0 TO Strangers - 1 DO
+    Call(crowd[i], port, "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    last := 0; REPEAT code := TCP.ReadSome(crowd[i], block, 0, LEN(block), n); IF n > 0 THEN last := block[n - 1] END UNTIL (code # IO.Ok) & (code # IO.WouldBlock) OR (n > 0) & (last = 10); ASSERT(last = 10)
+  END
+END Gather;
+
+(* Each writes the first bytes of block, as far as the system takes them. *)
+PROCEDURE All(from, to, count: INTEGER);
+VAR i, n, code: INTEGER;
+BEGIN FOR i := from TO to DO code := TCP.WriteSome(crowd[i], block, 0, count, n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)) END
+END All;
+
+(* Somebody new comes, says a word and hears it. How long did it take? Never if he gave up. *)
+PROCEDURE Ask(port: STRING): INTEGER;
+VAR stream: TCP.Stream; there: IP.Endpoint; ws: WebSocket.Socket; message: WebSocket.Message; clock: Time.Clock; begun: Time.Instant; took: Time.Duration; code, millis: INTEGER;
+BEGIN
+  Time.Now(clock, begun); ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, there)); code := TCP.Connect(stream, there); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock));
+  code := WebSocket.Connect(ws, stream, "ws://localhost:" + port + "/"); IF code = WebSocket.Ok THEN code := WebSocket.SendText(ws, "ping") END; IF code = WebSocket.Ok THEN code := WebSocket.Receive(ws, message) END;
+  ASSERT(Time.Since(clock, begun, took)); millis := Time.InMilliseconds(took); IF code = WebSocket.Ok THEN ASSERT(message.text = "ping") ELSE millis := Never END; code := WebSocket.Close(ws, WebSocket.Normal, "")
+RETURN millis
+END Ask;
+
+(* 5 send messages of 65528 bytes and never read, until the server takes nothing of them for a while, or 512 KiB each: that is more than its queue and
+   what the stand-in keeps. Not more of them: they would use up the network memory of the computer, which every other program on it needs too. *)
+PROCEDURE Pour;
+VAR clock: Time.Clock; begun: Time.Instant; took: Time.Duration; at, all: ARRAY 5 OF INTEGER; i, n, code: INTEGER;
+BEGIN
+  Time.Now(clock, begun);
+  REPEAT
+    FOR i := 0 TO LEN(at) - 1 DO n := 0; IF all[i] < 524288 THEN code := TCP.WriteSome(crowd[i], block, at[i], LEN(block) - at[i], n) END; INC(all[i], n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)); at[i] := (at[i] + n) MOD LEN(block); IF n > 0 THEN Time.Now(clock, begun) END END;
+    ASSERT(Time.Since(clock, begun, took))
+  UNTIL Time.InMilliseconds(took) >= 300
+END Pour;
+
+PROCEDURE Pause(millis: INTEGER);
+VAR clock: Time.Clock; begun: Time.Instant; took: Time.Duration;
+BEGIN Time.Now(clock, begun); REPEAT ASSERT(Time.Since(clock, begun, took)) UNTIL Time.InMilliseconds(took) >= millis
+END Pause;
+
+(* The four kinds. *)
+PROCEDURE Attack(port: STRING; kind: INTEGER);
+VAR i, j: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(block) - 1 DO block[i] := 0 END;
+  IF kind = 0 THEN block[0] := 131; block[1] := 128; All(0, Strangers - 1, 6)                                          (* a frame that does not exist *)
+  ELSIF kind = 1 THEN block[0] := 136; block[1] := 130; block[6] := 3; block[7] := 232; All(0, Strangers - 1, 8)       (* good-bye *)
+  ELSIF kind = 2 THEN block[0] := 130; block[1] := 254; block[2] := 255; block[3] := 248; Pour
+  ELSE block[0] := 1; block[1] := 129; All(0, Strangers - 1, 7);                                                        (* half a message, and Pings inside it *)
+    FOR i := 0 TO 15 DO block[6 * i] := 137; block[6 * i + 1] := 128 END; FOR j := 1 TO 20 DO All(0, Strangers - 1, 96) END
+  END
+END Attack;
+
+(* All of them have to go, whatever comes on their way out. *)
+PROCEDURE AllGone(last: INTEGER): BOOLEAN;
+VAR i, n, code: INTEGER; clock: Time.Clock; begun: Time.Instant; took: Time.Duration;
+BEGIN
+  Time.Now(clock, begun); i := 0;
+  REPEAT code := TCP.ReadSome(crowd[i], block, 0, LEN(block), n); IF (code # IO.Ok) & (code # IO.WouldBlock) THEN INC(i) END; ASSERT(Time.Since(clock, begun, took)) UNTIL (i > last) OR (Time.InMilliseconds(took) > 30000)
+RETURN i > last
+END AllGone;
+
+(* On a busy computer one try may take longer, but not three with new strangers each. *)
+PROCEDURE Fastest(port: STRING; kind: INTEGER): INTEGER;
+VAR tries, took, later, i, ignored: INTEGER;
+BEGIN
+  tries := 0;
+  REPEAT
+    Gather(port); Attack(port, kind); took := Ask(port); INC(tries);
+    (* Once more when all their Pings are answered, and only half a message is left. *)
+    IF (kind = 3) & (took <= Soon) THEN Pause(500); later := Ask(port); IF later > took THEN took := later END END;
+    IF (tries = 1) & (kind # 2) & (took <= Soon) THEN ASSERT(AllGone(Strangers - 1)) END;     (* strangers have to go *)
+    FOR i := 0 TO Strangers - 1 DO ignored := TCP.Close(crowd[i]) END
+  UNTIL (took <= Soon) OR (took > 5 * Soon) OR (tries = 3)
+RETURN took
+END Fastest;
+
+PROCEDURE Visit(port: STRING);
+VAR silent, half, stream: TCP.Stream; there: IP.Endpoint; ws: WebSocket.Socket; message: WebSocket.Message; i, code: INTEGER;
+    clock: Time.Clock; begun, now: Time.Instant; gone: Time.Duration;
+BEGIN
+  Time.Now(clock, begun); Call(silent, port, ""); Call(half, port, "GET / HTTP/1.1\r\nHost: a\r\n");
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, there)); code := TCP.Connect(stream, there); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock));
+  ASSERT(WebSocket.Connect(ws, stream, "ws://localhost:" + port + "/") = WebSocket.Ok);
+  FOR i := 1 TO 100 DO
+    ASSERT(WebSocket.SendText(ws, "a" + Text.FromInt(i)) = WebSocket.Ok); ASSERT(WebSocket.SendText(ws, "b") = WebSocket.Ok);
+    ASSERT(WebSocket.Receive(ws, message) = WebSocket.Ok); ASSERT(message.text = "a" + Text.FromInt(i));
+    ASSERT(WebSocket.Receive(ws, message) = WebSocket.Ok); ASSERT(message.text = "b")
+  END;
+  ASSERT(~HasEnded(silent) & ~HasEnded(half));  (* nobody waited for the strangers *)
+  REPEAT Time.Now(clock, now); ASSERT(Time.Elapsed(begun, now, gone)) UNTIL HasEnded(silent) & HasEnded(half) OR (Time.InNanoseconds(gone) > 30000000000);
+  ASSERT(HasEnded(silent) & HasEnded(half));  (* they had to go *)
+  ASSERT(Fastest(port, 0) <= Soon);  (* broken rules *)
+  ASSERT(Fastest(port, 1) <= Soon);  (* good-byes *)
+  ASSERT(Fastest(port, 2) <= Soon);  (* nobody reads *)
+  ASSERT(Fastest(port, 3) <= Soon);  (* halves and Pings *)
+  ASSERT(WebSocket.SendText(ws, "c") = WebSocket.Ok); ASSERT(WebSocket.Receive(ws, message) = WebSocket.Ok); ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Ok)
+END Visit;
+
+PROCEDURE main(): INTEGER;
+VAR child: Children.Child; outcome: Children.Outcome; program: STRING; args: ARRAY 1 OF STRING; code: INTEGER;
+BEGIN
+  IF Process.Argument(0, args[0]) = Process.Ok THEN Visit(args[0])
+  ELSE
+    ASSERT(Loop.Open(server, 0, WebSocket.NoOrigin)); args[0] := Text.FromInt(Loop.Port(server)); ASSERT(Process.ProgramName(program) = Process.Ok);
+    ASSERT(Children.Start(child, program, args, 1) = Children.Ok);
+    REPEAT ASSERT(Loop.Turn(server, 50)); code := Children.Wait(child, 0, outcome) UNTIL code # Children.Pending;
+    ASSERT((code = Children.Ok) & Children.Succeeded(outcome))
+  END
+RETURN 0
+END main;
+END Main.

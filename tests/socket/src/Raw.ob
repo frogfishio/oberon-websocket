@@ -1,0 +1,127 @@
+MODULE Raw;
+(* The scripted peer's side of a connection: plain bytes, exactly as told, with nothing of the library. *)
+IMPORT E := Host.Events, IO, N := Net.Status, IP := Net.IP, TCP := Net.TCP;
+
+CONST Limit = 10000;   (* no step of a script waits longer *)
+
+VAR events: E.Handle;
+
+PROCEDURE Await(VAR s: TCP.Stream; interest: INTEGER);
+VAR key, flags: INTEGER;
+BEGIN
+  ASSERT(TCP.Watch(events, s, interest, 1) = IO.Ok);
+  ASSERT(N.FromHost(E.Wait(events, Limit, key, flags)) = IO.Ok); ASSERT(TCP.Unwatch(events, s) = IO.Ok)
+END Await;
+
+PROCEDURE Pause*(millis: INTEGER);
+VAR key, flags: INTEGER;
+BEGIN ASSERT(N.FromHost(E.Wait(events, millis, key, flags)) = IO.WouldBlock)
+END Pause;
+
+PROCEDURE Dial*(port: STRING; VAR s: TCP.Stream);
+VAR server: IP.Endpoint; code: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, server)); code := TCP.Connect(s, server);
+  WHILE code = IO.WouldBlock DO Await(s, TCP.Writable); code := TCP.Finish(s) END;
+  ASSERT(code = IO.Ok); ASSERT(TCP.SetNoDelay(s, TRUE) = IO.Ok)
+END Dial;
+
+(* Send in separate writes of at most chunk bytes, and rest for a moment after every eighth. *)
+PROCEDURE Send*(VAR s: TCP.Stream; data: BYTES; chunk: INTEGER);
+VAR one: ARRAY 1024 OF BYTE; at, i, count, code, n, writes: INTEGER;
+BEGIN
+  at := 0; writes := 0; ASSERT(chunk <= LEN(one));
+  WHILE at < LEN(data) DO
+    count := LEN(data) - at;
+    IF count > chunk THEN count := chunk END;
+    FOR i := 0 TO count - 1 DO one[i] := data[at + i] END;
+    code := TCP.WriteSome(s, one, 0, count, n);
+    IF code = IO.WouldBlock THEN Await(s, TCP.Writable)
+    ELSE
+      ASSERT(code = IO.Ok); INC(at, n); INC(writes);
+      IF (chunk < 8) & (writes MOD 8 = 0) THEN Pause(1) END
+    END
+  END
+END Send;
+
+(* Send one byte if the other side still listens. *)
+PROCEDURE Trickle*(VAR s: TCP.Stream);
+VAR one: ARRAY 1 OF BYTE; code, n: INTEGER;
+BEGIN
+  one[0] := 120; code := TCP.WriteSome(s, one, 0, 1, n);
+  ASSERT((code = IO.Ok) OR (code = IO.Closed) OR (code = IO.Failed))
+END Trickle;
+
+(* Send this again and again, with a rest of at least millis after each, until the other side listens no more. FALSE if it still does after
+   count times. *)
+PROCEDURE Pour*(VAR s: TCP.Stream; data: BYTES; millis, count: INTEGER): BOOLEAN;
+VAR one: ARRAY 1024 OF BYTE; i, code, n, times: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(data) - 1 DO one[i] := data[i] END; code := IO.Ok; times := 0;
+  WHILE (times < count) & (code = IO.Ok) DO
+    code := TCP.WriteSome(s, one, 0, LEN(data), n); ASSERT((code # IO.Ok) OR (n = LEN(data))); INC(times); Pause(millis)
+  END
+RETURN code # IO.Ok
+END Pour;
+
+(* Take count bytes, whatever they are, or fewer if the other side ends. *)
+PROCEDURE Swallow*(VAR s: TCP.Stream; count: INTEGER);
+VAR block: ARRAY 65536 OF BYTE; code, n, left: INTEGER;
+BEGIN
+  left := count; code := IO.Ok;
+  WHILE (left > 0) & (code = IO.Ok) DO
+    code := TCP.ReadSome(s, block, 0, 65536, n); IF code = IO.Ok THEN DEC(left, n) ELSIF code = IO.WouldBlock THEN Await(s, TCP.Readable); code := IO.Ok END
+  END
+END Swallow;
+
+(* The next bytes must be these. *)
+PROCEDURE Expect*(VAR s: TCP.Stream; want: BYTES);
+VAR one: ARRAY 1 OF BYTE; at, code, n: INTEGER;
+BEGIN
+  at := 0;
+  WHILE at < LEN(want) DO
+    code := TCP.ReadSome(s, one, 0, 1, n);
+    IF code = IO.WouldBlock THEN Await(s, TCP.Readable)
+    ELSE ASSERT(code = IO.Ok); ASSERT(one[0] = want[at]); INC(at)
+    END
+  END
+END Expect;
+
+(* The next thing must be the orderly end of the stream. *)
+PROCEDURE ExpectEnd*(VAR s: TCP.Stream);
+VAR one: ARRAY 1 OF BYTE; code, n: INTEGER;
+BEGIN
+  code := TCP.ReadSome(s, one, 0, 1, n);
+  WHILE code = IO.WouldBlock DO Await(s, TCP.Readable); code := TCP.ReadSome(s, one, 0, 1, n) END;
+  ASSERT(code = IO.End)
+END ExpectEnd;
+
+PROCEDURE Hang*(VAR s: TCP.Stream);
+BEGIN ASSERT(TCP.Close(s) = IO.Ok)
+END Hang;
+
+PROCEDURE Hex*(text: STRING): BYTES;
+VAR one: ARRAY 1 OF BYTE; result: BYTES; i, high: INTEGER;
+
+  PROCEDURE Digit(c: CHAR): INTEGER;
+  VAR n: INTEGER;
+  BEGIN IF c >= "a" THEN n := ORD(c) - 87 ELSE n := ORD(c) - 48 END
+  RETURN n
+  END Digit;
+
+BEGIN
+  i := 0;
+  WHILE i < LEN(text) DO
+    IF text[i] = " " THEN INC(i)
+    ELSE high := Digit(text[i]); one[0] := high * 16 + Digit(text[i + 1]); result := result + BYTES(one); INC(i, 2)
+    END
+  END
+RETURN result
+END Hex;
+
+PROCEDURE Finish;
+BEGIN ASSERT(N.FromHost(E.Close(events)) = IO.Ok)
+END Finish;
+
+BEGIN ASSERT(N.FromHost(E.Create(events)) = IO.Ok); DEFER Finish
+END Raw.

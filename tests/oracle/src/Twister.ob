@@ -1,0 +1,91 @@
+MODULE Twister;
+(* The random numbers of Python's random.Random, so that a seed keeps giving the same
+   test programs. The generator is MT19937 by Matsumoto and Nishimura, 2002. *)
+
+CONST N = 624; M = 397; Word* = 100000000H;
+
+TYPE State* = RECORD word: ARRAY N OF INTEGER; next: INTEGER END;
+
+PROCEDURE Xor(a, b: INTEGER): INTEGER;
+BEGIN RETURN ORD(BITS(a) / BITS(b))
+END Xor;
+
+PROCEDURE And(a, b: INTEGER): INTEGER;
+BEGIN RETURN ORD(BITS(a) * BITS(b))
+END And;
+
+(* Python seeds with init_by_array, here with a key of one word. *)
+PROCEDURE Seed*(VAR s: State; seed: INTEGER);
+VAR i, k, last: INTEGER;
+BEGIN
+  ASSERT((seed >= 0) & (seed < Word));
+  s.word[0] := 19650218;
+  FOR i := 1 TO N - 1 DO
+    last := s.word[i - 1]; s.word[i] := (1812433253 * Xor(last, last DIV 40000000H) + i) MOD Word
+  END;
+  i := 1;
+  FOR k := 1 TO N DO
+    last := s.word[i - 1];
+    s.word[i] := (Xor(s.word[i], Xor(last, last DIV 40000000H) * 1664525 MOD Word) + seed) MOD Word;
+    INC(i); IF i = N THEN s.word[0] := s.word[N - 1]; i := 1 END
+  END;
+  FOR k := 1 TO N - 1 DO
+    last := s.word[i - 1];
+    s.word[i] := (Xor(s.word[i], Xor(last, last DIV 40000000H) * 1566083941 MOD Word) - i) MOD Word;
+    INC(i); IF i = N THEN s.word[0] := s.word[N - 1]; i := 1 END
+  END;
+  s.word[0] := 80000000H; s.next := N
+END Seed;
+
+PROCEDURE Refill(VAR s: State);
+VAR i, y, x: INTEGER;
+BEGIN
+  FOR i := 0 TO N - 1 DO
+    y := s.word[i] DIV 80000000H * 80000000H + s.word[(i + 1) MOD N] MOD 80000000H;
+    x := Xor(s.word[(i + M) MOD N], y DIV 2);
+    IF ODD(y) THEN x := Xor(x, 9908B0DFH) END;
+    s.word[i] := x
+  END;
+  s.next := 0
+END Refill;
+
+(* The top count bits of the next word, 1 to 32 of them. *)
+PROCEDURE Bits*(VAR s: State; count: INTEGER): INTEGER;
+VAR y: INTEGER;
+BEGIN
+  IF s.next = N THEN Refill(s) END;
+  y := s.word[s.next]; INC(s.next);
+  y := Xor(y, y DIV 800H);
+  y := Xor(y, And(y * 80H, 9D2C5680H));
+  y := Xor(y, And(y * 8000H, 0EFC60000H));
+  y := Xor(y, y DIV 40000H)
+RETURN ASR(y, 32 - count)
+END Bits;
+
+(* random() *)
+PROCEDURE Fraction*(VAR s: State): REAL;
+VAR a, b: INTEGER;
+BEGIN a := Bits(s, 27); b := Bits(s, 26)
+RETURN FLT(a * 67108864 + b) / 9007199254740992.0
+END Fraction;
+
+(* randrange(low, high), for a distance of at most 32 bits. *)
+PROCEDURE Range*(VAR s: State; low, high: INTEGER): INTEGER;
+VAR size, bits, x: INTEGER;
+BEGIN
+  size := high - low; ASSERT((size > 0) & (size < Word));
+  bits := 0; WHILE LSL(1, bits) <= size DO INC(bits) END;
+  REPEAT x := Bits(s, bits) UNTIL x < size
+RETURN low + x
+END Range;
+
+(* The next byte of randbytes: four to a word, a last short group from the top of its word.
+   left is the number of bytes still wanted, this one included; word keeps the group. *)
+PROCEDURE NextByte*(VAR s: State; index, left: INTEGER; VAR word: INTEGER): INTEGER;
+VAR byte: INTEGER;
+BEGIN
+  IF index MOD 4 = 0 THEN IF left >= 4 THEN word := Bits(s, 32) ELSE word := Bits(s, 8 * left) END END;
+  byte := word MOD 256; word := word DIV 256
+RETURN byte
+END NextByte;
+END Twister.

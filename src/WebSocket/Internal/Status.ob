@@ -1,0 +1,28 @@
+(** Internal, and may change in any version. The one numbering of statuses, roles and frame kinds, free of STRING so that the
+    frame modules work without a heap. Clients read these names from the module they use. *)
+MODULE WebSocket.Internal.Status;
+
+CONST Ok* = 0; InvalidRange* = 1; TooLarge* = 2; ProtocolError* = 3; InvalidText* = 4;
+      Closed* = 5; Truncated* = 6; InvalidState* = 7;
+      (* Progress of the frame modules. *)
+      NeedInput* = 8; NeedOutput* = 9; Done* = 10; Data* = 11; EndOfMessage* = 12; Control* = 13;
+      (* Handshake. *)
+      Syntax* = 14; NotUpgrade* = 15; WrongVersion* = 16; Forbidden* = 17; Refused* = 18;
+      BadReply* = 19; Unsupported* = 20;
+      (* Connection. *)
+      NoRandom* = 21; TimedOut* = 22; Lost* = 23; Busy* = 24; Failed* = 25; Later* = 26; QueueFull* = 27;
+
+      Server* = 1; Client* = 2;
+
+      (* The opcodes of RFC 6455, section 5.2. *)
+      Continuation* = 0; Text* = 1; Binary* = 2; Close* = 8; Ping* = 9; Pong* = 10;
+
+      MaxControl* = 125; NoCode* = 1005; NoClose* = 1006;   (* LIMITS.md#fixed-by-the-standards *)
+
+(* The codes that may appear in a Close frame: RFC 6455, section 7.4, and the later entries 1012 to
+   1014 of the IANA registry. 1004, 1005, 1006 and 1015 must never be sent. *)
+PROCEDURE ValidCode*(code: INTEGER): BOOLEAN;
+RETURN (code >= 1000) & (code <= 1003) OR (code >= 1007) & (code <= 1014)
+       OR (code >= 3000) & (code <= 4999)
+END ValidCode;
+END WebSocket.Internal.Status.

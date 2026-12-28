@@ -1,0 +1,227 @@
+MODULE Main;
+(* A peer has said something and hung up, or the system refuses what is written to him: what he said is still heard, and nobody waits for more. Without
+   a network: tests/door/stdlib has a Net.TCP whose peers exist only in the program. Each scene is played with calls that wait and in a loop. *)
+IMPORT WebSocket, S := WebSocket.Writer, IP := Net.IP, TCP := Net.TCP, IO, Text, Time;
+
+CONST
+  Needed = TCP.IsDoor;   (* no IsDoor? This test needs the modules in tests/door/stdlib, see README, Running the tests *)
+  Block = 4096;          (* what the library reads at a time *)
+  Long = 5000;           (* ms that a Receive may wait. Nobody waits here at all *)
+  Brief = 100;           (* ms that he may take nothing *)
+  Yes = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+  Soon = 2000;           (* ms: far less than Long, and more than a busy computer needs for a scene *)
+  Half = "HTTP/1.1 503 Service Unavailable\r\n"; Page = Half + "Content-Length: 0\r\n\r\n";
+
+VAR ws: WebSocket.Socket; got: WebSocket.Message; listener: TCP.Listener; place: IP.Endpoint; guest: INTEGER; inLoop: BOOLEAN;
+    clock: Time.Clock; begun: Time.Instant; patience: INTEGER;    (* timeoutMillis for the next Meet *)
+
+PROCEDURE Many(count: INTEGER): STRING;
+VAR text: STRING;
+BEGIN ASSERT(Text.Repeat("a", count, text))
+RETURN text
+END Many;
+
+(* A frame of a client. Its mask is zero, so the content stands there as it is. *)
+PROCEDURE Frame(kind: INTEGER; content: STRING): STRING;
+VAR head: STRING; size: INTEGER;
+BEGIN
+  size := LEN(content); head := STR(CHR(128 + kind));
+  IF size < 126 THEN head := head + STR(CHR(128 + size)) ELSE head := head + STR(CHR(254)) + STR(CHR(size DIV 256)) + STR(CHR(size MOD 256)) END
+RETURN head + STR(CHR(0)) + STR(CHR(0)) + STR(CHR(0)) + STR(CHR(0)) + content
+END Frame;
+
+PROCEDURE Say(text: STRING): STRING;
+RETURN Frame(S.Text, text)
+END Say;
+
+PROCEDURE Knock(): STRING;
+RETURN Frame(S.Ping, "p")
+END Knock;
+
+(* 1001 *)
+PROCEDURE Bye(): STRING;
+RETURN Frame(S.Close, STR(CHR(3)) + STR(CHR(233)) + "bye")
+END Bye;
+
+(* More Pings than one Receive takes in a loop. *)
+PROCEDURE Pile(): STRING;
+VAR pings: STRING;
+BEGIN ASSERT(Text.Repeat(Knock(), 40, pings))
+RETURN pings
+END Pile;
+
+(* Somebody who has said this. *)
+PROCEDURE Meet(words: STRING);
+VAR stream: TCP.Stream; settings: WebSocket.Settings; none: BYTES; status: INTEGER;
+BEGIN
+  INC(guest); TCP.Come(guest, words); ASSERT(TCP.Accept(listener, stream) = IO.Ok); settings.receiveMillis := Long; settings.closeMillis := Long;
+  settings.timeoutMillis := patience;
+  IF inLoop THEN status := WebSocket.AttachToLoop(ws, stream, none, settings) ELSE status := WebSocket.Attach(ws, stream, none, settings) END;
+  ASSERT(status = WebSocket.Ok); Time.Now(clock, begun)
+END Meet;
+
+PROCEDURE Hears(text: STRING): BOOLEAN;
+RETURN (WebSocket.Receive(ws, got) = WebSocket.Ok) & (got.text = text)
+END Hears;
+
+(* It is over: the stream is closed, nothing was written after a refusal, and nobody has waited. *)
+PROCEDURE IsOver(): BOOLEAN;
+VAR took: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, begun, took))
+RETURN ~WebSocket.IsOpen(ws) & ~TCP.IsIn(guest) & (TCP.Late(guest) <= 0) & (Time.InMilliseconds(took) < Soon)
+END IsOver;
+
+PROCEDURE KnowsWhy(): BOOLEAN;
+RETURN (WebSocket.CloseCode(ws) = WebSocket.GoingAway) & (WebSocket.CloseReason(ws) = "bye")
+END KnowsWhy;
+
+PROCEDURE KnowsNothing(): BOOLEAN;
+RETURN (WebSocket.CloseCode(ws) = WebSocket.NoClose) & (WebSocket.CloseReason(ws) = "")
+END KnowsNothing;
+
+(* In a loop one Receive takes only a part of many frames. *)
+PROCEDURE Next(): INTEGER;
+VAR status: INTEGER;
+BEGIN REPEAT status := WebSocket.Receive(ws, got) UNTIL (status # WebSocket.Later) OR ~WebSocket.HasMore(ws)
+RETURN status
+END Next;
+
+(* The answer to a Ping is refused. *)
+PROCEDURE Pings;
+VAR writes: INTEGER;
+BEGIN
+  FOR writes := 0 TO 1 DO
+    Meet(Say("one") + Knock() + Say("two") + Knock() + Knock() + Say("three") + Bye()); TCP.Hang(guest); TCP.Cut(guest, writes);
+    ASSERT(Hears("one")); ASSERT(Hears("two"));  (* behind a Ping *)
+    ASSERT(Hears("three")); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed);  (* and his Close *)
+    ASSERT(KnowsWhy()); ASSERT(IsOver())  (* and not a byte after the refusal *)
+  END;
+  Meet(Knock() + Knock() + Bye()); TCP.Hang(guest); TCP.Cut(guest, 0); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed); ASSERT(KnowsWhy()); ASSERT(IsOver());
+  Meet(Pile() + Say("one") + Pile() + Bye()); TCP.Hang(guest); TCP.Cut(guest, 0); ASSERT((Next() = WebSocket.Ok) & (got.text = "one"));  (* behind many Pings *)
+  ASSERT(Next() = WebSocket.Closed); ASSERT(KnowsWhy()); ASSERT(IsOver());
+  (* He hung up without a word. *)
+  Meet(Knock() + Say("one")); TCP.Hang(guest); TCP.Cut(guest, 0); ASSERT(Hears("one")); ASSERT(WebSocket.HasMore(ws));  (* no event may come for it *)
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost); ASSERT(KnowsNothing()); ASSERT(IsOver());
+  (* A broken rule stays one. *)
+  Meet(Knock() + Frame(3, "")); TCP.Hang(guest); TCP.Cut(guest, 0); ASSERT(WebSocket.Receive(ws, got) = WebSocket.ProtocolError); ASSERT(IsOver())
+END Pings;
+
+(* The system refuses, but he is still there and says nothing more. *)
+PROCEDURE StillThere;
+BEGIN
+  Meet(Knock()); TCP.Cut(guest, 0); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost);  (* nobody waits for him *)
+  ASSERT(KnowsNothing()); ASSERT(IsOver());
+  Meet(Knock() + STR(CHR(128 + S.Text)) + STR(CHR(130))); TCP.Cut(guest, 0); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost); ASSERT(IsOver())
+END StillThere;
+
+(* What we say is refused. *)
+PROCEDURE Sends;
+VAR how, status: INTEGER; none: BYTES;
+BEGIN
+  FOR how := 0 TO 2 DO
+    Meet(Say("unread") + Knock() + Bye()); TCP.Hang(guest); TCP.Cut(guest, 0);
+    IF how = 0 THEN status := WebSocket.SendText(ws, "a") ELSIF how = 1 THEN status := WebSocket.SendBytes(ws, none) ELSE status := WebSocket.Ping(ws) END;
+    ASSERT(status = WebSocket.Lost); ASSERT(KnowsWhy());  (* after a send *)
+    ASSERT(IsOver()); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed)
+  END;
+  Meet(Say("unread")); TCP.Cut(guest, 0); ASSERT(WebSocket.SendText(ws, "a") = WebSocket.Lost); ASSERT(KnowsNothing()); ASSERT(IsOver());
+  (* After a Ping whose answer was refused, there is still a message to answer. *)
+  Meet(Knock() + Say("one") + Bye()); TCP.Hang(guest); TCP.Cut(guest, 0); ASSERT(Hears("one")); ASSERT(WebSocket.SendText(ws, "a") = WebSocket.Lost); ASSERT(KnowsWhy()); ASSERT(IsOver())
+END Sends;
+
+(* His Close is looked for in 16 blocks, and not in a 17th. *)
+PROCEDURE Far;
+VAR blocks, i: INTEGER; words: STRING;
+BEGIN
+  FOR blocks := 15 TO 16 DO
+    words := ""; FOR i := 1 TO blocks DO words := words + Say(Many(Block - 8)) END;
+    Meet(words + Bye() + Say(Many(Block))); TCP.Cut(guest, 0); ASSERT(WebSocket.SendText(ws, "a") = WebSocket.Lost);
+    IF blocks = 15 THEN ASSERT(KnowsWhy()) ELSE ASSERT(KnowsNothing()); ASSERT(TCP.Unread(guest) > Block) END;  (* not without end *)
+    ASSERT(IsOver())
+  END
+END Far;
+
+(* Our Close is refused. *)
+PROCEDURE Closes;
+BEGIN
+  Meet(Say("unread") + Bye()); TCP.Hang(guest); TCP.Cut(guest, 0); ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Ok);  (* he had closed *)
+  ASSERT(KnowsWhy()); ASSERT(IsOver());
+  Meet(Say("unread")); TCP.Hang(guest); TCP.Cut(guest, 0); ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Lost); ASSERT(KnowsNothing()); ASSERT(IsOver())
+END Closes;
+
+(* He is there and takes nothing, until our time for it is over. That ends the connection, and his Close is heard as well. *)
+PROCEDURE Stuck;
+VAR way: INTEGER; took: Time.Duration;
+BEGIN
+  patience := Brief;
+  FOR way := 0 TO 1 DO
+    IF ~inLoop THEN
+      Meet(Knock() + Say("unread") + Bye()); TCP.Fill(guest);
+      IF way = 0 THEN ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost); ASSERT(KnowsWhy())  (* a Pong is stuck *)
+      ELSE ASSERT(WebSocket.SendText(ws, "a") = WebSocket.Lost); ASSERT(KnowsWhy()) END  (* a send is stuck *)
+    ELSE
+      Meet(Say("unread") + Bye()); TCP.Fill(guest); ASSERT(WebSocket.SendText(ws, "a") = WebSocket.Ok);
+      REPEAT ASSERT(Time.Since(clock, begun, took)) UNTIL Time.InMilliseconds(took) > 3 * Brief;
+      IF way = 0 THEN ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost); ASSERT(KnowsWhy())  (* the queue is stuck *)
+      ELSE ASSERT(~WebSocket.Advance(ws)); ASSERT(KnowsWhy()) END
+    END;
+    ASSERT(IsOver())
+  END;
+  patience := 0
+END Stuck;
+
+(* In a loop: something waits for him in the queue when the system refuses. *)
+PROCEDURE Queues;
+VAR first: STRING;
+BEGIN
+  first := Many(Block - 8);
+  Meet(Say(first) + Say("two") + Bye()); TCP.Fill(guest); ASSERT(WebSocket.SendText(ws, "a") = WebSocket.Ok); TCP.Hang(guest); TCP.Cut(guest, 0);
+  ASSERT(Hears(first));  (* though the queue is lost *)
+  ASSERT(WebSocket.HasMore(ws)); ASSERT(WebSocket.Wants(ws) = TCP.Readable);
+  ASSERT(WebSocket.Advance(ws)); ASSERT(Hears("two")); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed); ASSERT(KnowsWhy()); ASSERT(IsOver());
+  (* He is still there. *)
+  Meet(""); TCP.Fill(guest); ASSERT(WebSocket.SendText(ws, "a") = WebSocket.Ok); TCP.Cut(guest, 0); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost); ASSERT(IsOver());
+  (* Advance is the first to notice. *)
+  Meet(Say("unread") + Bye()); TCP.Fill(guest); ASSERT(WebSocket.SendText(ws, "a") = WebSocket.Ok); TCP.Hang(guest); TCP.Cut(guest, 0);
+  ASSERT(~WebSocket.Advance(ws)); ASSERT(KnowsWhy());  (* after Advance *)
+  ASSERT(IsOver());
+  (* The same when our Close waits. *)
+  Meet(Say("unread") + Bye()); TCP.Fill(guest); ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Ok); ASSERT(WebSocket.Advance(ws)); TCP.Hang(guest); TCP.Cut(guest, 0);
+  ASSERT(~WebSocket.Advance(ws)); ASSERT(KnowsWhy());  (* after our Close *)
+  ASSERT(IsOver())
+END Queues;
+
+(* A client whose request is refused, or who is not even connected. *)
+PROCEDURE Connects;
+VAR code, turn: INTEGER;
+
+  PROCEDURE Ask(words: STRING; hangs: BOOLEAN): INTEGER;
+  VAR stream: TCP.Stream; settings: WebSocket.Settings;
+  BEGIN
+    INC(guest); TCP.Expect(guest, words, code); IF hangs THEN TCP.Hang(guest) END; TCP.Cut(guest, 0); ASSERT(TCP.Connect(stream, place) = IO.WouldBlock); settings.handshakeMillis := Long; Time.Now(clock, begun)
+  RETURN WebSocket.ConnectWith(ws, stream, "ws://localhost:8080/", settings)
+  END Ask;
+
+BEGIN
+  code := IO.Ok;    (* and then the request is refused *)
+  FOR turn := 0 TO 1 DO
+    ASSERT(Ask(Page, TRUE) = WebSocket.Refused); ASSERT(WebSocket.ResponseStatus(ws) = 503);  (* his answer *)
+    ASSERT(IsOver());
+    ASSERT(Ask("", TRUE) = WebSocket.Lost); ASSERT(WebSocket.ResponseStatus(ws) = 0); ASSERT(IsOver());
+    ASSERT(Ask(Half, TRUE) = WebSocket.Lost); ASSERT(WebSocket.ResponseStatus(ws) = 0); ASSERT(IsOver());
+    ASSERT(Ask("", FALSE) = WebSocket.Lost); ASSERT(IsOver());     (* he is still there *)
+    ASSERT(Ask(Yes, TRUE) = WebSocket.BadReply);  (* he cannot know our key *)
+    ASSERT(~WebSocket.IsOpen(ws)); ASSERT(IsOver());
+    code := IO.Failed
+  END
+END Connects;
+
+PROCEDURE main(): INTEGER;
+VAR address: IP.Address; turn: INTEGER;
+BEGIN
+  ASSERT(IP.Parse("127.0.0.1", address) & IP.MakeEndpoint(address, 8080, place)); ASSERT(TCP.Listen(listener, place, 9) = IO.Ok);
+  FOR turn := 0 TO 1 DO inLoop := turn = 1; Pings; StillThere; Sends; Far; Closes; Stuck END;
+  Queues; Connects
+RETURN 0
+END main;
+END Main.

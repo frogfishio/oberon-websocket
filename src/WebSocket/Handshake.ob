@@ -1,0 +1,555 @@
+(** The opening handshake of RFC 6455 as text: no socket, no clock and no random numbers. A server that has read a request
+    itself calls Answer, and a client calls Ask and Check. Module WebSocket does all of this for you. *)
+MODULE WebSocket.Handshake;
+IMPORT S := WebSocket.Internal.Status, Bytes, M := Bytes.Managed, T := Text, SHA1 := Crypto.Legacy.SHA1,
+       Base64 := Encoding.Base64, Encoding, IP := Net.IP, Strings := URI.Strings;
+
+CONST
+      (** It worked. *)
+      Ok* = S.Ok;
+      (** An argument makes no sense, such as a malformed list of origins. *)
+      InvalidRange* = S.InvalidRange;
+      (** The head is longer than MaxHead. *)
+      TooLarge* = S.TooLarge;
+      (** The head is not complete: read more and call again with all of it. *)
+      Truncated* = S.Truncated;
+      (** The head is malformed. *)
+      Syntax* = S.Syntax;
+      (** The request does not ask for a WebSocket. *)
+      NotUpgrade* = S.NotUpgrade;
+      (** The client does not speak version 13. *)
+      WrongVersion* = S.WrongVersion;
+      (** The page that wants to connect is not in the list of origins. *)
+      Forbidden* = S.Forbidden;
+      (** The server gave a proper answer other than 101. See StatusCode. *)
+      Refused* = S.Refused;
+      (** The server said 101, but breaks the rules. *)
+      BadReply* = S.BadReply;
+
+      (** As the list of origins: everyone may connect. *)
+      AnyOrigin* = "*";
+      (** In the list of origins: programs that send no Origin, as those that are not browsers, may connect. *)
+      NoOrigin* = "none";
+      (** The most bytes of a request or response head, with its blank line. *)
+      MaxHead* = 16384;   (* LIMITS.md#head-of-the-handshake *)
+
+      CR = 13; LF = 10; Space = 32; Tab = 9; Comma = 44; Colon = 58;   (* LIMITS.md#fixed-by-the-standards *)
+
+(** 16 unpredictable bytes for one request, such as from Crypto.Random.Fill. Never use them twice. *)
+TYPE Nonce* = ARRAY 16 OF BYTE;   (* LIMITS.md#fixed-by-the-standards *)
+     (** What both sides agreed on. response is the 101 response to send. target is that of the request, such as /chat?room=1.
+         origin is the Origin of the request, empty if it had none. protocol is the chosen subprotocol, or empty. used is the
+         size of the head: bytes after it belong to the first frame. A server gets every field, a client only protocol and
+         used. *)
+     Agreement* = RECORD
+       response*: STRING;
+       target*: STRING;
+       origin*: STRING;
+       protocol*: STRING;
+       used*: INTEGER
+     END;
+     Head = RECORD
+       data: ARRAY MaxHead OF BYTE;
+       first: Bytes.Range;  (* the start line *)
+       fields, used: INTEGER
+     END;
+
+PROCEDURE Lower(c: INTEGER): INTEGER;
+VAR result: INTEGER;
+BEGIN
+  result := c;
+  IF (c >= 65) & (c <= 90) THEN INC(result, 32) END
+RETURN result
+END Lower;
+
+(* The token characters of RFC 9110, section 5.6.2. *)
+PROCEDURE TokenChar(c: INTEGER): BOOLEAN;
+RETURN (c >= 48) & (c <= 57) OR (Lower(c) >= 97) & (Lower(c) <= 122)
+       OR (c = 33) OR (c >= 35) & (c <= 39) OR (c = 42) OR (c = 43) OR (c = 45) OR (c = 46)
+       OR (c = 94) OR (c = 95) OR (c = 96) OR (c = 124) OR (c = 126)
+END TokenChar;
+
+PROCEDURE IsToken(text: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < LEN(text)) & TokenChar(ORD(text[i])) DO INC(i) END
+RETURN (i > 0) & (i = LEN(text))
+END IsToken;
+
+(* Take the next item of a list separated by spaces. *)
+PROCEDURE NextItem(list: STRING; VAR at: INTEGER; VAR item: STRING): BOOLEAN;
+VAR start: INTEGER; found: BOOLEAN;
+BEGIN
+  WHILE (at < LEN(list)) & (list[at] = " ") DO INC(at) END;
+  start := at;
+  WHILE (at < LEN(list)) & (list[at] # " ") DO INC(at) END;
+  found := at > start;
+  IF found THEN ASSERT(T.Substr(list, start, at - start, item)) END
+RETURN found
+END NextItem;
+
+(* ---- The head of an HTTP/1.1 message ---- *)
+
+(* Find the end of the line at h.data[at] and check its characters. *)
+PROCEDURE Line(h: Head; count, at: INTEGER; VAR stop: INTEGER): INTEGER;
+VAR status, c: INTEGER;
+BEGIN
+  stop := at; c := Space;
+  WHILE (stop < count) & ((c = Tab) OR (c >= Space) & (c # 127)) DO
+    c := h.data[stop];
+    IF (c = Tab) OR (c >= Space) & (c # 127) THEN INC(stop) END
+  END;
+  IF stop = count THEN status := Truncated
+  ELSIF c # CR THEN status := Syntax
+  ELSIF stop + 1 = count THEN status := Truncated
+  ELSIF h.data[stop + 1] # LF THEN status := Syntax
+  ELSE status := Ok
+  END
+RETURN status
+END Line;
+
+(* Copy and check a whole head. After Ok every line is well formed. *)
+PROCEDURE Load(source: BYTES; VAR h: Head): INTEGER;
+VAR part: Bytes.Range; status, at, stop, i: INTEGER;
+BEGIN
+  part.start := 0; part.count := LEN(source);
+  IF part.count > MaxHead THEN part.count := MaxHead END;
+  ASSERT(M.CopyFrom(source, part, h.data, 0));
+  status := Line(h, part.count, 0, stop);
+  IF status = Ok THEN
+    h.first.start := 0; h.first.count := stop; h.fields := stop + 2; at := h.fields;
+    IF stop = 0 THEN status := Syntax END
+  END;
+  WHILE (status = Ok) & (stop > 0) DO
+    status := Line(h, part.count, at, stop);
+    IF status # Ok THEN (* The loop ends. *)
+    ELSIF stop = at THEN h.used := at + 2; stop := 0
+    ELSE
+      i := at;
+      WHILE TokenChar(h.data[i]) DO INC(i) END;
+      IF (i = at) OR (h.data[i] # Colon) THEN status := Syntax END;
+      at := stop + 2
+    END
+  END;
+  IF (status = Truncated) & (LEN(source) >= MaxHead) THEN status := TooLarge END
+RETURN status
+END Load;
+
+PROCEDURE Trim(h: Head; VAR part: Bytes.Range);
+BEGIN
+  WHILE (part.count > 0) & ((h.data[part.start] = Space) OR (h.data[part.start] = Tab)) DO
+    INC(part.start); DEC(part.count)
+  END;
+  WHILE (part.count > 0) & ((h.data[part.start + part.count - 1] = Space)
+        OR (h.data[part.start + part.count - 1] = Tab)) DO DEC(part.count) END
+END Trim;
+
+(* The bytes are those of an ASCII name, whatever the case of its letters. *)
+PROCEDURE Same(h: Head; part: Bytes.Range; name: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  IF part.count = LEN(name) THEN
+    WHILE (i < part.count) & (Lower(h.data[part.start + i]) = Lower(ORD(name[i]))) DO INC(i) END
+  END
+RETURN (part.count = LEN(name)) & (i = part.count)
+END Same;
+
+(* Find the next field of this name at or after at, which starts at h.fields. *)
+PROCEDURE NextField(h: Head; name: STRING; VAR at: INTEGER; VAR value: Bytes.Range): BOOLEAN;
+VAR part: Bytes.Range; stop: INTEGER; found: BOOLEAN;
+BEGIN
+  found := FALSE;
+  WHILE ~found & (at < h.used - 2) DO   (* LIMITS.md#fixed-by-the-standards *)
+    part.start := at; part.count := 0;
+    WHILE h.data[part.start + part.count] # Colon DO INC(part.count) END;
+    stop := part.start + part.count + 1; value.start := stop;
+    WHILE h.data[stop] # CR DO INC(stop) END;
+    value.count := stop - value.start; at := stop + 2;
+    found := Same(h, part, name)
+  END;
+  IF found THEN Trim(h, value) END
+RETURN found
+END NextField;
+
+PROCEDURE CountFields(h: Head; name: STRING; VAR value: Bytes.Range): INTEGER;
+VAR at, n: INTEGER; next: Bytes.Range;
+BEGIN
+  at := h.fields; n := 0;
+  WHILE NextField(h, name, at, next) DO value := next; INC(n) END
+RETURN n
+END CountFields;
+
+(* Take the next nonempty item of a list separated by commas. *)
+PROCEDURE NextElement(h: Head; VAR rest, item: Bytes.Range): BOOLEAN;
+BEGIN
+  item.count := 0;
+  WHILE (item.count = 0) & (rest.count > 0) DO
+    item.start := rest.start;
+    WHILE (rest.count > 0) & (h.data[rest.start] # Comma) DO
+      INC(item.count); INC(rest.start); DEC(rest.count)
+    END;
+    IF rest.count > 0 THEN INC(rest.start); DEC(rest.count) END;
+    Trim(h, item)
+  END
+RETURN item.count > 0
+END NextElement;
+
+(* The lists in all fields of this name together contain the token. *)
+PROCEDURE Lists(h: Head; name, token: STRING): BOOLEAN;
+VAR at: INTEGER; value, item: Bytes.Range; found: BOOLEAN;
+BEGIN
+  at := h.fields; found := FALSE;
+  WHILE ~found & NextField(h, name, at, value) DO
+    WHILE ~found & NextElement(h, value, item) DO found := Same(h, item, token) END
+  END
+RETURN found
+END Lists;
+
+(* As STRING, if it is all visible ASCII. *)
+PROCEDURE Visible(h: Head; part: Bytes.Range; VAR text: STRING): BOOLEAN;
+VAR i, at: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < part.count) & (h.data[part.start + i] > Space) & (h.data[part.start + i] < 127) DO INC(i) END;
+  IF i = part.count THEN ASSERT(T.DecodeField(h.data, part, text, at) = 0) END
+RETURN i = part.count
+END Visible;
+
+(** The value of a header field in a request or response head, whatever the case of its name. Several fields of one name are
+    joined with a comma. FALSE if it is absent, is not UTF-8, or if the head is malformed, and then value is unchanged. *)
+PROCEDURE Header*(head: BYTES; name: STRING; VAR value: STRING): BOOLEAN;
+VAR h: Head; at, errorAt: INTEGER; part: Bytes.Range; found, good: BOOLEAN; text, joined: STRING;
+BEGIN
+  good := Load(head, h) = Ok; found := FALSE; at := h.fields;
+  WHILE good & NextField(h, name, at, part) DO
+    good := T.DecodeField(h.data, part, text, errorAt) = 0;
+    IF found THEN joined := joined + (", " + text) ELSE joined := text; found := TRUE END
+  END;
+  IF good & found THEN value := joined END
+RETURN good & found
+END Header;
+
+(* ---- Keys and lists that both sides use ---- *)
+
+PROCEDURE AcceptKey(key: STRING): STRING;
+VAR digest: SHA1.Digest; code: ARRAY 28 OF BYTE; part: Bytes.Range; n, at: INTEGER; text: STRING;   (* LIMITS.md#fixed-by-the-standards *)
+BEGIN
+  SHA1.HashText(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", digest);
+  part.count := LEN(digest); ASSERT(Base64.Encode(digest, part, code, n) = Encoding.Ok);
+  part.count := n; ASSERT(T.DecodeField(code, part, text, at) = 0)
+RETURN text
+END AcceptKey;
+
+PROCEDURE KeyOf(nonce: Nonce): STRING;
+VAR code: ARRAY 24 OF BYTE; part: Bytes.Range; n, at: INTEGER; text: STRING;   (* LIMITS.md#fixed-by-the-standards *)
+BEGIN
+  part.count := LEN(nonce); ASSERT(Base64.Encode(nonce, part, code, n) = Encoding.Ok);
+  part.count := n; ASSERT(T.DecodeField(code, part, text, at) = 0)
+RETURN text
+END KeyOf;
+
+(* A list of different subprotocol names. Return it separated by commas. *)
+PROCEDURE Protocols(list: STRING; VAR joined: STRING): BOOLEAN;
+VAR at, seen: INTEGER; item, other: STRING; ok: BOOLEAN;
+BEGIN
+  at := 0; ok := TRUE; joined := "";
+  WHILE ok & NextItem(list, at, item) DO
+    ok := IsToken(item); seen := 0;
+    WHILE ok & NextItem(list, seen, other) & (seen < at) DO ok := other # item END;
+    IF joined = "" THEN joined := item ELSE joined := joined + (", " + item) END
+  END
+RETURN ok
+END Protocols;
+
+(* ---- The server ---- *)
+
+(* The host of an address, and its port if that is not the usual one, as they stand in the header Host. FALSE if there is no host, or
+   one that a browser would decode and take for another, or if there is no such port. *)
+PROCEDURE HostOf(parts: Strings.Parts; usual: INTEGER; VAR host: STRING): BOOLEAN;
+VAR port, at: INTEGER; ok: BOOLEAN;
+BEGIN
+  port := usual; ok := (parts.host # "") & ~T.Contains(parts.host, "%");
+  IF ok & (parts.port # "") THEN ok := T.ParseInt(parts.port, port, at) = 0 END;
+  ok := ok & (port >= 1) & (port <= 65535);   (* LIMITS.md#fixed-by-the-standards *)
+  IF ok THEN host := parts.host; IF port # usual THEN host := host + ":" + T.FromInt(port) END END
+RETURN ok
+END HostOf;
+
+(* A browser sends an IPv6 address in its shortest form, and the last four bytes in hexadecimal too: [0:0::1] becomes [::1], and [::ffff:127.0.0.1]
+   becomes [::ffff:7f00:1]. IP.Format has such a mapped address with dots, so the end of it is looked at behind a beginning that is not mapped. *)
+PROCEDURE IsShortest(text: STRING): BOOLEAN;
+VAR address: IP.Address; rest: STRING;
+BEGIN IF T.RemovePrefix(text, "::ffff:", rest) THEN text := "1:2:3:4:5:6:" + rest END
+RETURN IP.Parse(text, address) & (IP.Format(address) = text)
+END IsShortest;
+
+(* A browser takes a host whose last part is a number for an address, and sends it in its one usual form: 2130706433 and 127.0.0.1. become
+   127.0.0.1. *)
+PROCEDURE SentAsItIs(host: STRING): BOOLEAN;
+VAR name, last: STRING; i: INTEGER; isNumber, same: BOOLEAN; address: IP.Address;
+BEGIN
+  IF T.RemovePrefix(host, "[", name) THEN same := T.RemoveSuffix(name, "]", last) & IsShortest(T.LowerASCII(last))
+  ELSE
+    IF ~T.RemoveSuffix(host, ".", name) THEN name := host END; ASSERT(T.Substr(name, T.LastIndex(name, ".") + 1, LEN(name) - T.LastIndex(name, ".") - 1, last));
+    isNumber := last # ""; FOR i := 0 TO LEN(last) - 1 DO isNumber := isNumber & (last[i] >= "0") & (last[i] <= "9") END;
+    same := ~(isNumber OR T.StartsWith(T.LowerASCII(last), "0x")) OR IP.Parse(host, address)
+  END
+RETURN same
+END SentAsItIs;
+
+(* One entry of the list of origins. Refuse what no browser would ever send, because such an entry
+   would silently match nothing: a path, a wildcard, a default port. *)
+PROCEDURE OriginEntry(entry: STRING): BOOLEAN;
+VAR parts: Strings.Parts; scheme, host: STRING; at, usual: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (Strings.Split(entry, parts, at) = Strings.Ok) & (parts.scheme # "") & ~parts.hasUserInfo & (parts.path = "") & ~parts.hasQuery & ~parts.hasFragment
+        & ~T.Contains(entry, "*") & ~T.Contains(entry, ",");
+  scheme := T.LowerASCII(parts.scheme); IF scheme = "http" THEN usual := 80 ELSIF scheme = "https" THEN usual := 443 ELSE usual := 0 END;      (* no scheme has port 0 as its usual one *)
+  (* Exactly as it is written: no usual port, and none that is empty or begins with 0. *)
+  IF ok & parts.hasPort THEN ok := HostOf(parts, usual, host) & (host = parts.host + ":" + parts.port)
+  ELSIF ok THEN ok := (parts.host # "") & ~T.Contains(parts.host, "%") END;
+  ok := ok & SentAsItIs(parts.host)
+RETURN ok OR (entry = AnyOrigin) OR (entry = NoOrigin)
+END OriginEntry;
+
+(** Whether Answer can use these lists. Ask when your program starts, so that a mistake in its settings shows before the first
+    visitor. *)
+PROCEDURE ValidPolicy*(origins, protocols: STRING): BOOLEAN;
+VAR at, n: INTEGER; item: STRING; ok: BOOLEAN;
+BEGIN
+  at := 0; n := 0; ok := TRUE;
+  WHILE ok & NextItem(origins, at, item) DO ok := OriginEntry(item); INC(n) END
+RETURN ok & (n > 0) & Protocols(protocols, item)
+END ValidPolicy;
+
+PROCEDURE Permits(origins, origin: STRING; present: BOOLEAN): BOOLEAN;
+VAR at: INTEGER; item: STRING; ok: BOOLEAN;
+BEGIN
+  at := 0; ok := FALSE;
+  WHILE ~ok & NextItem(origins, at, item) DO
+    ok := (item = AnyOrigin) OR ~present & (item = NoOrigin)
+          OR present & (item # NoOrigin) & T.EqualFoldASCII(item, origin)
+  END
+RETURN ok
+END Permits;
+
+(* The first of our subprotocols that the client offers too. FALSE if its offer is malformed. *)
+PROCEDURE Choose(h: Head; protocols: STRING; VAR chosen: STRING): BOOLEAN;
+VAR at, ours: INTEGER; value, item: Bytes.Range; ok: BOOLEAN; offer, offers, mine: STRING;
+BEGIN
+  at := h.fields; ok := TRUE; offers := " ";
+  WHILE ok & NextField(h, "Sec-WebSocket-Protocol", at, value) DO
+    WHILE ok & NextElement(h, value, item) DO
+      ok := Visible(h, item, offer) & IsToken(offer);
+      IF ok THEN offers := offers + (offer + " ") END
+    END
+  END;
+  ours := 0; chosen := "";
+  WHILE ok & (chosen = "") & NextItem(protocols, ours, mine) DO
+    IF T.Contains(offers, " " + mine + " ") THEN chosen := mine END
+  END
+RETURN ok
+END Choose;
+
+(* GET, a target and HTTP/1.1, with one space between them. *)
+PROCEDURE RequestLine(h: Head; VAR target: STRING): INTEGER;
+VAR part, method, version: Bytes.Range; status, stop: INTEGER;
+BEGIN
+  stop := h.first.count; method.start := 0; method.count := 0;
+  WHILE (method.count < stop) & (h.data[method.count] # Space) DO INC(method.count) END;
+  part.start := method.count + 1; part.count := 0;
+  WHILE (part.start + part.count < stop) & (h.data[part.start + part.count] # Space) DO INC(part.count) END;
+  version.start := part.start + part.count + 1; version.count := stop - version.start;
+  IF (method.count = 0) OR (part.count = 0) OR (version.count <= 0) OR ~Visible(h, part, target) THEN
+    status := Syntax
+  ELSIF ~(T.StartsWith(target, "/") OR T.StartsWith(T.LowerASCII(target), "http://")
+          OR T.StartsWith(T.LowerASCII(target), "https://")) OR T.Contains(target, "#") THEN
+    status := Syntax
+  ELSIF ~Same(h, method, "GET") OR (h.data[0] # 71) OR (h.data[1] # 69) OR (h.data[2] # 84)
+        OR ~Same(h, version, "HTTP/1.1") THEN status := NotUpgrade
+  ELSE status := Ok
+  END
+RETURN status
+END RequestLine;
+
+(* A body would be taken for frames. *)
+PROCEDURE NoBody(h: Head): BOOLEAN;
+VAR value: Bytes.Range; n: INTEGER;
+BEGIN n := CountFields(h, "Content-Length", value)
+RETURN ((n = 0) OR (n = 1) & Same(h, value, "0")) & (CountFields(h, "Transfer-Encoding", value) = 0)
+END NoBody;
+
+PROCEDURE ValidKey(h: Head; part: Bytes.Range; VAR key: STRING): BOOLEAN;
+VAR code: ARRAY 24 OF BYTE; nonce: ARRAY 18 OF BYTE; whole: Bytes.Range; n, at: INTEGER;   (* LIMITS.md#fixed-by-the-standards *)
+BEGIN
+  whole.count := LEN(code);
+  RETURN (part.count = LEN(code)) & Visible(h, part, key)
+         & Bytes.Copy(h.data, part.start, part.count, code, 0)
+         & (Base64.Decode(code, whole, nonce, n, at) = Encoding.Ok) & (n = 16)
+END ValidKey;
+
+(** Check the head of a request, from its first byte through its blank line. origins lists the web pages that may connect,
+    separated by spaces: https://example.com http://localhost:8080. NoOrigin in the list admits programs that send no Origin,
+    and AnyOrigin admits everyone. protocols lists the subprotocols of this server, best first, and may be empty.
+    After Ok send agreed.response. After Truncated read more. After any other status except InvalidRange send Refusal(status)
+    and close. *)
+PROCEDURE Answer*(head: BYTES; origins, protocols: STRING; VAR agreed: Agreement): INTEGER;
+VAR h: Head; result: Agreement; status, count: INTEGER; value, version, key, host: Bytes.Range;
+    text, secret: STRING;
+BEGIN
+  IF ~ValidPolicy(origins, protocols) THEN status := InvalidRange
+  ELSE status := Load(head, h)
+  END;
+  IF status = Ok THEN status := RequestLine(h, result.target) END;
+  IF status = Ok THEN
+    count := CountFields(h, "Origin", value);
+    IF (CountFields(h, "Host", host) # 1) OR (host.count = 0) OR ~Visible(h, host, text)
+       OR ~NoBody(h) OR (count > 1) OR (count = 1) & ~Visible(h, value, result.origin) THEN status := Syntax
+    ELSIF ~Lists(h, "Upgrade", "websocket") OR ~Lists(h, "Connection", "Upgrade") THEN
+      status := NotUpgrade
+    ELSIF (CountFields(h, "Sec-WebSocket-Version", version) # 1) OR ~Same(h, version, "13") THEN
+      status := WrongVersion
+    ELSIF (CountFields(h, "Sec-WebSocket-Key", key) # 1) OR ~ValidKey(h, key, secret)
+          OR ~Choose(h, protocols, result.protocol) THEN status := Syntax
+    ELSIF ~Permits(origins, result.origin, count = 1) THEN status := Forbidden
+    ELSE
+      text := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+              + "Sec-WebSocket-Accept: " + AcceptKey(secret) + "\r\n";
+      IF result.protocol # "" THEN
+        text := text + ("Sec-WebSocket-Protocol: " + result.protocol + "\r\n")
+      END;
+      result.response := text + "\r\n"; result.used := h.used; agreed := result
+    END
+  END
+RETURN status
+END Answer;
+
+(** The HTTP response for a request that Answer did not accept, whole and ready to send. Close the connection after it. *)
+PROCEDURE Refusal*(status: INTEGER): STRING;
+VAR line: STRING;
+BEGIN
+  IF status = Forbidden THEN line := "403 Forbidden\r\n"
+  ELSIF status = NotUpgrade THEN line := "426 Upgrade Required\r\nUpgrade: websocket\r\n"
+  ELSIF status = WrongVersion THEN
+    line := "426 Upgrade Required\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+  ELSIF status = TooLarge THEN line := "431 Request Header Fields Too Large\r\n"
+  ELSE line := "400 Bad Request\r\n"
+  END;
+  IF T.StartsWith(line, "426") THEN line := line + "Connection: Upgrade, close\r\n"
+  ELSE line := line + "Connection: close\r\n"
+  END
+RETURN "HTTP/1.1 " + line + "Content-Length: 0\r\n\r\n"
+END Refusal;
+
+(* ---- The client ---- *)
+
+(* What ws:// and wss:// have of their own: RFC 6455, section 3. A part after # is not allowed, and a user or a password would end up
+   in logs. All else is read as every other URI. *)
+PROCEDURE SplitURL(url: STRING; VAR host, target: STRING): BOOLEAN;
+VAR parts: Strings.Parts; scheme: STRING; at, usual: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := Strings.Split(url, parts, at) = Strings.Ok; scheme := T.LowerASCII(parts.scheme);
+  IF scheme = "ws" THEN usual := 80 ELSIF scheme = "wss" THEN usual := 443 ELSE ok := FALSE END;
+  ok := ok & ~parts.hasUserInfo & ~parts.hasFragment & HostOf(parts, usual, host);
+  IF ok THEN
+    target := parts.path; IF target = "" THEN target := "/" END;
+    IF parts.hasQuery THEN target := target + "?" + parts.query END
+  END
+RETURN ok
+END SplitURL;
+
+(* Lines "Name: value" separated by \n. The handshake's own fields are refused, and so is every
+   control character, so that a value cannot smuggle in another line. *)
+PROCEDURE ExtraHeaders(headers: STRING; VAR lines: STRING): BOOLEAN;
+VAR scan: T.LineScanner; line, name, value: STRING; ok: BOOLEAN; i: INTEGER;
+BEGIN
+  T.Lines(headers, scan); ok := TRUE; lines := "";
+  WHILE ok & T.NextLine(scan, line) DO
+    ok := T.Cut(line, ":", name, value);
+    IF ok THEN
+      name := T.LowerASCII(name);
+      ok := IsToken(name) & ~T.StartsWith(name, "sec-websocket-") & (name # "host") & (name # "upgrade")
+            & (name # "connection") & (name # "content-length") & (name # "transfer-encoding");
+      FOR i := 0 TO LEN(value) - 1 DO ok := ok & ((value[i] >= " ") & (value[i] # 7FX) OR (value[i] = 9X)) END
+    END;
+    lines := lines + (line + "\r\n")
+  END
+RETURN ok
+END ExtraHeaders;
+
+(** Make the request for a ws:// or wss:// URL, as URI.Strings reads it: escape a space, brackets in a query and letters outside ASCII
+    first. A user, a password or a part after # is refused. nonce is new for every request. protocols lists the subprotocols to offer,
+    best first, separated by spaces, and may be empty. headers holds further lines such as Authorization: Bearer abc,
+    separated by \n, and may be empty. Ok, InvalidRange if one of them cannot be sent, or TooLarge if the head would exceed
+    MaxHead. For wss you bring the TLS connection. *)
+PROCEDURE Ask*(url, protocols, headers: STRING; nonce: Nonce; VAR request: STRING): INTEGER;
+VAR host, target, offer, extra, text: STRING; status: INTEGER;
+BEGIN
+  IF ~SplitURL(url, host, target) OR ~Protocols(protocols, offer) OR ~ExtraHeaders(headers, extra) THEN
+    status := InvalidRange
+  ELSE
+    text := "GET " + target + " HTTP/1.1\r\nHost: " + host
+            + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + KeyOf(nonce)
+            + "\r\nSec-WebSocket-Version: 13\r\n";
+    IF offer # "" THEN text := text + ("Sec-WebSocket-Protocol: " + offer + "\r\n") END;
+    text := text + (extra + "\r\n");
+    IF T.UTF8Length(text) > MaxHead THEN status := TooLarge ELSE request := text; status := Ok END
+  END
+RETURN status
+END Ask;
+
+(* The number in the status line of a response head, or -1. *)
+PROCEDURE Code(h: Head): INTEGER;
+VAR part: Bytes.Range; i, code: INTEGER;
+BEGIN
+  part.start := 0; part.count := 9; code := -1;   (* LIMITS.md#fixed-by-the-standards *)
+  IF (h.first.count >= 12) & Same(h, part, "HTTP/1.1 ") & ((h.first.count = 12) OR (h.data[12] = Space)) THEN   (* LIMITS.md#fixed-by-the-standards *)
+    code := 0;
+    FOR i := 9 TO 11 DO   (* LIMITS.md#fixed-by-the-standards *)
+      IF (code >= 0) & (h.data[i] >= 48) & (h.data[i] <= 57) THEN code := code * 10 + (h.data[i] - 48)
+      ELSE code := -1
+      END
+    END
+  END
+RETURN code
+END Code;
+
+(** The code in the first line of a response, such as 404 after Refused. -1 if head is no whole response head. *)
+PROCEDURE StatusCode*(head: BYTES): INTEGER;
+VAR h: Head; code: INTEGER;
+BEGIN
+  code := -1;
+  IF Load(head, h) = Ok THEN code := Code(h) END
+RETURN code
+END StatusCode;
+
+(** Check the head of the response to the request that Ask made with this nonce and these protocols. Ok, and agreed has
+    protocol and used. Refused: the server gave a proper HTTP answer other than 101. BadReply: a 101 that breaks the rules.
+    Truncated: read more. Syntax or TooLarge: this is no head. *)
+PROCEDURE Check*(head: BYTES; nonce: Nonce; protocols: STRING; VAR agreed: Agreement): INTEGER;
+VAR h: Head; result: Agreement; status, count, code, at: INTEGER; value: Bytes.Range;
+    text, item: STRING; known: BOOLEAN;
+BEGIN
+  status := Load(head, h);
+  IF status = Ok THEN
+    code := Code(h);
+    IF code < 0 THEN status := Syntax ELSIF code # 101 THEN status := Refused END
+  END;
+  IF status = Ok THEN
+    count := CountFields(h, "Sec-WebSocket-Protocol", value); known := count = 0;
+    IF (count = 1) & Visible(h, value, result.protocol) THEN
+      at := 0;
+      WHILE ~known & NextItem(protocols, at, item) DO known := item = result.protocol END
+    END;
+    IF ~known OR ~Lists(h, "Upgrade", "websocket") OR ~Lists(h, "Connection", "Upgrade")
+       OR (CountFields(h, "Sec-WebSocket-Extensions", value) # 0)
+       OR (CountFields(h, "Sec-WebSocket-Accept", value) # 1) OR ~Visible(h, value, text)
+       OR (text # AcceptKey(KeyOf(nonce))) THEN status := BadReply
+    ELSE result.used := h.used; agreed := result
+    END
+  END
+RETURN status
+END Check;
+END WebSocket.Handshake.

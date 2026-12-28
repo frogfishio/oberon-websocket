@@ -1,0 +1,160 @@
+MODULE Wire;
+(* RFC 6455 frames, the plainest way that works: whole frames, whole streams and one reader
+   that says what a correct reader must report. It shares nothing with WebSocket. *)
+
+CONST
+  Size* = 4096; MaxFrame* = 300; MaxMessage* = 500;
+  Server* = 1; Client* = 2;                                                    (* who reads *)
+  Closed* = 5; TooLarge* = 2; Protocol* = 3; BadText* = 4; Truncated* = 6;    (* WebSocket.Internal.Status *)
+
+TYPE
+  Data* = RECORD n*: INTEGER; at*: ARRAY Size OF INTEGER END;
+  Key* = RECORD used*: BOOLEAN; at*: ARRAY 4 OF INTEGER END;
+
+  (* Where a text stands: how many more bytes its character needs, and the range of the next. *)
+  UTF8 = RECORD need, low, high: INTEGER END;
+
+PROCEDURE Put*(VAR d: Data; byte: INTEGER);
+BEGIN d.at[d.n] := byte; INC(d.n)
+END Put;
+
+PROCEDURE Append*(VAR d: Data; more: Data);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO more.n - 1 DO Put(d, more.at[i]) END
+END Append;
+
+(* A number of so many bytes, the highest first. *)
+PROCEDURE PutNumber*(VAR d: Data; value, bytes: INTEGER);
+BEGIN
+  WHILE bytes > 0 DO DEC(bytes); Put(d, ASR(value, 8 * bytes) MOD 256) END
+END PutNumber;
+
+PROCEDURE Xor(a, b: INTEGER): INTEGER;
+BEGIN RETURN ORD(BITS(a) / BITS(b))
+END Xor;
+
+(* The start of a frame, before its payload. RFC 6455, 5.2. *)
+PROCEDURE Head*(opcode, length: INTEGER; final: BOOLEAN; key: Key; VAR f: Data);
+VAR mask, i: INTEGER;
+BEGIN
+  f.n := 0; Put(f, 128 * ORD(final) + opcode); mask := 128 * ORD(key.used);
+  IF length < 126 THEN Put(f, mask + length)
+  ELSIF length < 65536 THEN Put(f, mask + 126); PutNumber(f, length, 2)
+  ELSE Put(f, mask + 127); PutNumber(f, length, 8)
+  END;
+  IF key.used THEN FOR i := 0 TO 3 DO Put(f, key.at[i]) END END
+END Head;
+
+(* Payload byte i as it is sent: masked if there is a key. *)
+PROCEDURE Sent*(byte, i: INTEGER; key: Key): INTEGER;
+BEGIN IF key.used THEN byte := Xor(byte, key.at[i MOD 4]) END
+RETURN byte
+END Sent;
+
+(* A frame with the bytes start to stop - 1 of data. *)
+PROCEDURE Frame*(opcode: INTEGER; data: Data; start, stop: INTEGER; final: BOOLEAN; key: Key; VAR f: Data);
+VAR i: INTEGER;
+BEGIN
+  Head(opcode, stop - start, final, key, f);
+  FOR i := start TO stop - 1 DO Put(f, Sent(data.at[i], i - start, key)) END
+END Frame;
+
+(* One more byte of UTF-8, by the table of RFC 3629, section 4. FALSE if no text goes on so. *)
+PROCEDURE Follows(VAR u: UTF8; b: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  IF u.need > 0 THEN ok := (b >= u.low) & (b <= u.high); DEC(u.need); u.low := 80H; u.high := 0BFH
+  ELSE
+    u.low := 80H; u.high := 0BFH;
+    IF b < 80H THEN
+    ELSIF (b >= 0C2H) & (b <= 0DFH) THEN u.need := 1
+    ELSIF (b >= 0E0H) & (b <= 0EFH) THEN u.need := 2; IF b = 0E0H THEN u.low := 0A0H ELSIF b = 0EDH THEN u.high := 9FH END
+    ELSIF (b >= 0F0H) & (b <= 0F4H) THEN u.need := 3; IF b = 0F0H THEN u.low := 90H ELSIF b = 0F4H THEN u.high := 8FH END
+    ELSE ok := FALSE
+    END
+  END
+RETURN ok
+END Follows;
+
+(* RFC 6455, 7.4, and the codes registered since then. *)
+PROCEDURE ValidCode(c: INTEGER): BOOLEAN;
+BEGIN RETURN (c >= 1000) & (c <= 1003) OR (c >= 1007) & (c <= 1014) OR (c >= 3000) & (c <= 4999)
+END ValidCode;
+
+(* What a reader in this role reports: each complete message and control frame as kind, two
+   bytes of length and payload, then the final status. *)
+PROCEDURE Read*(wire: Data; role: INTEGER; VAR log: Data);
+VAR at, status, first, opcode, length, kind, i, have: INTEGER; final, whole, masked: BOOLEAN;
+    key: Key; data, message: Data; text, reason, fresh: UTF8;
+
+  (* There are this many more bytes. *)
+  PROCEDURE Has(count: INTEGER): BOOLEAN;
+  BEGIN IF (status = 0) & (at + count > wire.n) THEN status := Truncated END
+  RETURN status = 0
+  END Has;
+
+  PROCEDURE Require(ok: BOOLEAN; otherwise: INTEGER);
+  BEGIN IF (status = 0) & ~ok THEN status := otherwise END
+  END Require;
+
+  PROCEDURE Number(bytes: INTEGER): INTEGER;
+  VAR x: INTEGER;
+  BEGIN x := 0; WHILE bytes > 0 DO x := x * 256 + wire.at[at]; INC(at); DEC(bytes) END
+  RETURN x
+  END Number;
+
+  PROCEDURE Report(kind: INTEGER; what: Data);
+  BEGIN Put(log, kind); PutNumber(log, what.n, 2); Append(log, what)
+  END Report;
+
+BEGIN
+  at := 0; status := 0; kind := 0; log.n := 0;
+  REPEAT
+    IF Has(1) THEN
+      first := Number(1); final := first >= 128; opcode := first MOD 16;
+      Require(first DIV 16 MOD 8 = 0, Protocol);
+      Require((opcode <= 2) OR (opcode >= 8) & (opcode <= 10) & final, Protocol);
+      IF opcode = 0 THEN Require(kind # 0, Protocol) ELSIF opcode <= 2 THEN Require(kind = 0, Protocol) END
+    END;
+    IF Has(1) THEN
+      length := Number(1); masked := length >= 128; length := length MOD 128;
+      Require(masked = (role = Server), Protocol); Require((opcode < 8) OR (length <= 125), Protocol);
+      IF length = 126 THEN IF Has(2) THEN length := Number(2); Require(length >= 126, Protocol) END
+      ELSIF length = 127 THEN
+        IF Has(1) THEN Require(wire.at[at] < 128, Protocol) END;
+        IF Has(8) THEN length := Number(8); Require(length >= 65536, Protocol) END
+      END
+    END;
+    key.used := masked;
+    IF masked & Has(4) THEN FOR i := 0 TO 3 DO key.at[i] := Number(1) END END;
+    IF opcode < 8 THEN Require((length <= MaxFrame) & (message.n + length <= MaxMessage), TooLarge) END;
+    IF status = 0 THEN
+      whole := at + length <= wire.n; have := length; IF ~whole THEN have := wire.n - at END;
+      data.n := 0; FOR i := 0 TO have - 1 DO Put(data, Sent(Number(1), i, key)) END;
+      IF opcode < 8 THEN
+        IF opcode # 0 THEN kind := opcode; text := fresh END;
+        IF kind = 1 THEN
+          FOR i := 0 TO data.n - 1 DO Require(Follows(text, data.at[i]), BadText) END;
+          IF whole & final THEN Require(text.need = 0, BadText) END
+        END;
+        Require(whole, Truncated);
+        IF status = 0 THEN
+          Append(message, data); IF final THEN Report(kind, message); message.n := 0; kind := 0 END
+        END
+      ELSE
+        Require(whole, Truncated);
+        IF (opcode = 8) & whole THEN
+          Require((data.n = 0) OR (data.n >= 2) & ValidCode(data.at[0] * 256 + data.at[1]), Protocol);
+          reason := fresh;
+          FOR i := 2 TO data.n - 1 DO Require(Follows(reason, data.at[i]), BadText) END;
+          Require(reason.need = 0, BadText)
+        END;
+        IF status = 0 THEN Report(opcode, data) END;
+        IF opcode = 8 THEN Require(FALSE, Closed) END
+      END
+    END
+  UNTIL status # 0;
+  Put(log, status)
+END Read;
+END Wire.

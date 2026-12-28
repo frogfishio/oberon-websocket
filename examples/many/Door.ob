@@ -1,0 +1,78 @@
+MODULE Main;
+(* The door of the example, without a network: tests/door/stdlib has a Net.TCP whose visitors exist only in the program. Who hangs up before he is
+   let in holds up nobody. When the system has no room the door rests, and nobody asks without end. *)
+IMPORT Loop, WebSocket, TCP := Net.TCP, Text, Time;
+
+CONST
+  Needed = TCP.IsDoor;   (* no IsDoor? This test needs the modules in tests/door/stdlib, see README, Running the tests *)
+  Hello = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+VAR server: Loop.Server; last: INTEGER;
+
+PROCEDURE Come;
+BEGIN INC(last); TCP.Come(last, Hello)
+END Come;
+
+(* Until the last one has his answer. *)
+PROCEDURE Serve;
+VAR turns: INTEGER;
+BEGIN
+  WHILE (LEN(TCP.Heard(last)) = 0) & (turns < 1000) DO ASSERT(Loop.Turn(server, 10)); INC(turns) END;
+  ASSERT(TCP.IsIn(last) & Text.StartsWith(TCP.Heard(last), "HTTP/1.1 101 "));
+  ASSERT(TCP.Unclosed() = 1)        (* only what the server waits with *)
+END Serve;
+
+(* So many hang up, and somebody stands behind them. *)
+PROCEDURE Leavers(count: INTEGER);
+BEGIN
+  TCP.Lack(TCP.Nothing); TCP.Leave(count); Come; Serve;
+  ASSERT(TCP.rests = 0);            (* nobody waited for them *)
+  ASSERT(TCP.Probes() = count)      (* who comes in asks the system for nothing *)
+END Leavers;
+
+(* Nobody comes in for a long time. *)
+PROCEDURE Many;
+BEGIN TCP.Lack(TCP.Nothing); TCP.Leave(300); Come; WHILE ~TCP.IsIn(last) & (TCP.rests < 5) DO ASSERT(Loop.Turn(server, 10)) END; ASSERT(TCP.rests = 2); (* a rest for each 129 *) Serve
+END Many;
+
+(* Two rows, between which nobody was there, are not one long row. *)
+PROCEDURE Twice;
+BEGIN
+  TCP.Lack(TCP.Nothing); TCP.Leave(100); WHILE TCP.Waiting() > 0 DO ASSERT(Loop.Turn(server, 0)) END; ASSERT(Loop.Turn(server, 0));
+  TCP.Leave(100); Come; Serve; ASSERT(TCP.rests = 0)   (* two rows *)
+END Twice;
+
+(* The others have their turn after 128, whether they came in or had left. *)
+PROCEDURE Turns;
+BEGIN
+  TCP.Lack(TCP.Nothing); TCP.Leave(100); Come; TCP.Leave(100); Come;
+  ASSERT(Loop.Turn(server, 0)); ASSERT(TCP.IsIn(last - 1) & (TCP.asked = 128));   (* one of them came in *)
+  Serve; ASSERT(TCP.rests = 0)      (* somebody came in *)
+END Turns;
+
+(* Four stand there while the system has no room, for more than half a second. The server knows after most calls of Accept. *)
+PROCEDURE NoRoom(why, most, left: INTEGER);
+VAR i: INTEGER; clock: Time.Clock; begun: Time.Instant; took: Time.Duration;
+BEGIN
+  TCP.Lack(why); FOR i := 1 TO 4 DO Come END;
+  WHILE (TCP.rests = 0) & (TCP.asked < 10000) DO ASSERT(Loop.Turn(server, 0)) END;
+  ASSERT(TCP.asked = most);         (* it knew soon, but not too soon *)
+  ASSERT(Loop.Turn(server, 0)); ASSERT(TCP.Waiting() = left);   (* the others keep their place *)
+  IF why # TCP.UsedUp THEN
+    Time.Now(clock, begun); REPEAT ASSERT(Loop.Turn(server, 1000)); ASSERT(Time.Since(clock, begun, took)) UNTIL Time.InMilliseconds(took) >= 500;
+    ASSERT(TCP.asked <= 8 * (most + 1))  (* it rests, and does not ask without end *)
+  END;
+  TCP.Lack(TCP.Nothing); WHILE TCP.Waiting() > 0 DO ASSERT(Loop.Turn(server, 1000)) END; Serve
+END NoRoom;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  ASSERT(Loop.Open(server, 0, WebSocket.NoOrigin)); Leavers(0); Leavers(1); Leavers(100); Leavers(128); Twice; Turns;
+  NoRoom(TCP.Kept, 1, 4); NoRoom(TCP.UsedUp, 1, 3); NoRoom(TCP.NoMemory, 129, 4); NoRoom(TCP.Flickers, 1, 4); Many;
+  ASSERT(TCP.IsIn(1));              (* nobody had to go for any of this *)
+  FOR i := 1 TO last DO IF TCP.IsIn(i) THEN TCP.Hang(i) END END; FOR i := 1 TO 100 DO ASSERT(Loop.Turn(server, 0)) END;
+  FOR i := 1 TO last DO ASSERT(~TCP.IsIn(i)) END   (* all places are free, and nothing is left in memory *)
+RETURN 0
+END main;
+END Main.

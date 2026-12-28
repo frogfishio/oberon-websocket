@@ -1,0 +1,262 @@
+MODULE Main;
+(* The frame reader and writer, without a heap. *)
+IMPORT R := WebSocket.Reader, W := WebSocket.Writer, F := Fixtures, Bytes;
+
+CONST Big = 70000; Max = 9223372036854775807;
+
+VAR wire, seen: F.Data; large, sent, back: ARRAY Big + 20 OF BYTE;
+
+PROCEDURE Set(VAR r: Bytes.Range; start, count: INTEGER);
+BEGIN r.start := start; r.count := count
+END Set;
+
+(* Read source[0 .. n) in pieces: the first of cut bytes, the others of chunk bytes. Collect the
+   transcript that fixtures.py describes, and return its size. *)
+PROCEDURE Run(VAR r: R.Reader; source: F.Data; n, cut, chunk: INTEGER): INTEGER;
+VAR work: F.Data; payload: R.Payload; input, part: Bytes.Range; used, start, m, i, status, size: INTEGER;
+    ended: BOOLEAN;
+
+  PROCEDURE Head(kind, count: INTEGER);
+  BEGIN seen[m] := kind; seen[m + 1] := count DIV 256; seen[m + 2] := count MOD 256; INC(m, 3)
+  END Head;
+
+BEGIN
+  FOR i := 0 TO n - 1 DO work[i] := source[i] END;
+  used := 0; start := 0; m := 3; ended := FALSE; Set(input, 0, 0);
+  REPEAT
+    IF input.count = 0 THEN
+      Set(input, used, chunk);
+      IF used = 0 THEN input.count := cut END;
+      IF input.count > n - used THEN input.count := n - used END
+    END;
+    status := R.Next(r, work, input, part); used := input.start;
+    IF status = R.Data THEN
+      ASSERT((part.count > 0) & (part.start + part.count = input.start));
+      FOR i := part.start TO part.start + part.count - 1 DO
+        (* Control frames may come between the pieces, so messages are gathered apart. *)
+        back[start] := work[i]; INC(start)
+      END
+    ELSIF status = R.EndOfMessage THEN
+      DEC(m, 3); Head(R.Kind(r), start);
+      FOR i := 0 TO start - 1 DO seen[m] := back[i]; INC(m) END;
+      INC(m, 3); start := 0
+    ELSIF status = R.Control THEN
+      size := R.ReadControl(r, payload); DEC(m, 3); Head(R.Kind(r), size);
+      FOR i := 0 TO size - 1 DO seen[m] := payload[i]; INC(m) END;
+      INC(m, 3)
+    ELSIF (status # R.NeedInput) OR (used = n) THEN
+      IF status = R.NeedInput THEN status := R.Finish(r); ASSERT(status = R.Truncated) END;
+      ended := TRUE
+    ELSE ASSERT(input.count = 0)
+    END
+  UNTIL ended;
+  seen[m - 3] := status;
+  IF status = R.Closed THEN ASSERT((R.ErrorAt(r) = -1) & (R.Finish(r) = R.Ok))
+  ELSE
+    ASSERT((R.ErrorAt(r) >= 0) & (R.ErrorAt(r) <= used) & (R.CloseCode(r) = 1006));
+    ASSERT((R.Next(r, work, input, part) = status) & (R.Finish(r) = status))
+  END
+RETURN m - 2
+END Run;
+
+PROCEDURE Sessions;
+VAR r: R.Reader; want: F.Data; i, role, n, m, cut: INTEGER;
+
+  PROCEDURE Check(cut, chunk: INTEGER);
+  VAR j: INTEGER;
+  BEGIN
+    ASSERT(R.Open(r, role, F.MaxFrame, F.MaxMessage) = R.Ok);
+    ASSERT(Run(r, wire, n, cut, chunk) = m);
+    FOR j := 0 TO m - 1 DO ASSERT(seen[j] = want[j]) END
+  END Check;
+
+BEGIN
+  FOR i := 0 TO F.Count - 1 DO
+    F.Session(i, role, wire, n, want, m);
+    Check(n, n); Check(1, 1); Check(2, 2); Check(3, 3); Check(7, 7);
+    IF n < 200 THEN
+      FOR cut := 1 TO n - 1 DO Check(cut, n) END
+    END
+  END
+END Sessions;
+
+(* One input, by its status and by the offset of the fault. *)
+PROCEDURE Fault(role: INTEGER; hex: ARRAY OF BYTE; want, at: INTEGER);
+VAR r: R.Reader; n, size, cut: INTEGER;
+BEGIN
+  F.Hex(hex, wire, n);
+  FOR cut := 1 TO n DO
+    ASSERT(R.Open(r, role, 100000, 100000) = R.Ok); size := Run(r, wire, n, cut, 1);
+    ASSERT(seen[size - 1] = want); ASSERT(R.ErrorAt(r) = at)
+  END
+END Fault;
+
+(* Every rule of RFC 6455, section 5, broken once. *)
+PROCEDURE Rules;
+BEGIN
+  Fault(R.Server, "810548656c6c6f"::bytes, R.ProtocolError, 1);        (* a client must mask *)
+  Fault(R.Client, "818537fa213d7f9f4d5158"::bytes, R.ProtocolError, 1); (* a server must not *)
+  Fault(R.Client, "c10161"::bytes, R.ProtocolError, 0);                (* reserved bits *)
+  Fault(R.Client, "a10161"::bytes, R.ProtocolError, 0);
+  Fault(R.Client, "910161"::bytes, R.ProtocolError, 0);
+  Fault(R.Client, "8300"::bytes, R.ProtocolError, 0);                  (* reserved opcodes *)
+  Fault(R.Client, "8700"::bytes, R.ProtocolError, 0);
+  Fault(R.Client, "8b00"::bytes, R.ProtocolError, 0);
+  Fault(R.Client, "8f00"::bytes, R.ProtocolError, 0);
+  Fault(R.Client, "0900"::bytes, R.ProtocolError, 0);                  (* a fragmented Ping *)
+  Fault(R.Client, "0800"::bytes, R.ProtocolError, 0);
+  Fault(R.Client, "897e007e00"::bytes, R.ProtocolError, 1);            (* a Ping of 126 bytes *)
+  Fault(R.Client, "8000"::bytes, R.ProtocolError, 0);                  (* a continuation of nothing *)
+  Fault(R.Client, "8101618000"::bytes, R.ProtocolError, 3);            (* nor after a whole message *)
+  Fault(R.Client, "0101618100"::bytes, R.ProtocolError, 3);            (* a message inside a message *)
+  Fault(R.Client, "0101618200"::bytes, R.ProtocolError, 3);
+  Fault(R.Client, "817e007d61"::bytes, R.ProtocolError, 3);            (* 125 in two bytes *)
+  Fault(R.Client, "817f000000000000ffff61"::bytes, R.ProtocolError, 9); (* 65535 in eight *)
+  Fault(R.Client, "817f8000000000000000"::bytes, R.ProtocolError, 2);  (* the highest bit *)
+  Fault(R.Client, "817f7fffffffffffffff"::bytes, R.TooLarge, 9);
+  Fault(R.Client, "880103"::bytes, R.ProtocolError, 2);                (* half a close code *)
+  Fault(R.Client, "880203e7"::bytes, R.ProtocolError, 2);              (* 999 *)
+  Fault(R.Client, "880203ec"::bytes, R.ProtocolError, 2);              (* 1004 *)
+  Fault(R.Client, "880203ed"::bytes, R.ProtocolError, 2);              (* 1005 *)
+  Fault(R.Client, "880203ee"::bytes, R.ProtocolError, 2);              (* 1006 *)
+  Fault(R.Client, "880203f7"::bytes, R.ProtocolError, 2);              (* 1015 *)
+  Fault(R.Client, "88020bb7"::bytes, R.ProtocolError, 2);              (* 2999 *)
+  Fault(R.Client, "88021388"::bytes, R.ProtocolError, 2);              (* 5000 *)
+  Fault(R.Client, "880303e8ff"::bytes, R.InvalidText, 4);              (* a reason that is not UTF-8 *)
+  Fault(R.Client, "8102c080"::bytes, R.InvalidText, 2);                (* an overlong NUL *)
+  Fault(R.Client, "8101e2"::bytes, R.InvalidText, 3);                  (* text that ends in a character *)
+  Fault(R.Client, "0101e28000"::bytes, R.InvalidText, 5);              (* also in an empty last frame *)
+  Fault(R.Client, "0101e28001ff"::bytes, R.InvalidText, 5)
+END Rules;
+
+(* The examples of RFC 6455, section 5.7. *)
+PROCEDURE Examples;
+VAR r: R.Reader; w: W.Writer; key: W.Key; input, room: Bytes.Range; n, i: INTEGER; hello, out: F.Data;
+
+  PROCEDURE Reads(role: INTEGER; hex, want: ARRAY OF BYTE);
+  VAR transcript: F.Data; m, i, cut: INTEGER;
+  BEGIN
+    F.Hex(hex, wire, n); F.Hex(want, transcript, m);
+    FOR cut := 1 TO n DO
+      ASSERT(R.Open(r, role, 1000, 1000) = R.Ok); ASSERT(Run(r, wire, n, cut, n) = m + 1);
+      FOR i := 0 TO m - 1 DO ASSERT(seen[i] = transcript[i]) END;
+      ASSERT(seen[m] = R.Truncated)
+    END
+  END Reads;
+
+BEGIN
+  Reads(R.Client, "810548656c6c6f"::bytes, "01000548656c6c6f"::bytes);
+  Reads(R.Server, "818537fa213d7f9f4d5158"::bytes, "01000548656c6c6f"::bytes);
+  Reads(R.Client, "010348656c80026c6f"::bytes, "01000548656c6c6f"::bytes);
+  Reads(R.Client, "890548656c6c6f"::bytes, "09000548656c6c6f"::bytes);
+  Reads(R.Server, "8a8537fa213d7f9f4d5158"::bytes, "0a000548656c6c6f"::bytes);
+  (* The masked Ping between two fragments is ours. *)
+  Reads(R.Client, "010348656c8902686980026c6f"::bytes, "090002686901000548656c6c6f"::bytes);
+  (* And written: the masked Hello. *)
+  F.Hex("48656c6c6f"::bytes, hello, n); F.Hex("37fa213d"::bytes, out, i);
+  FOR i := 0 TO 3 DO key[i] := out[i] END;
+  ASSERT((W.Open(w, W.Client) = W.Ok) & (W.SetKey(w, key) = W.Ok) & (W.Start(w, W.Text, 5, TRUE) = W.Ok));
+  Set(input, 0, 5); Set(room, 0, 100); ASSERT(W.Step(w, hello, input, out, room) = W.Done);
+  F.Hex("818537fa213d7f9f4d5158"::bytes, wire, n); ASSERT(room.start = n);
+  FOR i := 0 TO n - 1 DO ASSERT(out[i] = wire[i]) END
+END Examples;
+
+(* Text that is wrong is not delivered, not even its first half, and neither is a frame over a limit. *)
+PROCEDURE Limits;
+VAR r: R.Reader; input, part: Bytes.Range; n: INTEGER;
+BEGIN
+  F.Hex("8103616280"::bytes, wire, n); Set(input, 0, n); Set(part, 77, 77);
+  ASSERT(R.Open(r, R.Client, 3, 3) = R.Ok);
+  ASSERT((R.Next(r, wire, input, part) = R.InvalidText) & (part.start = 77) & (part.count = 77));
+  F.Hex("8103616263"::bytes, wire, n); Set(input, 0, n);
+  ASSERT(R.Open(r, R.Client, 2, 3) = R.Ok);
+  ASSERT((R.Next(r, wire, input, part) = R.TooLarge) & (part.start = 77) & (R.ErrorAt(r) = 1) & (input.start = 2));
+  Set(input, 0, n); ASSERT(R.Open(r, R.Client, 3, 2) = R.Ok);
+  ASSERT((R.Next(r, wire, input, part) = R.TooLarge) & (part.start = 77));
+  Set(input, 0, n); ASSERT(R.Open(r, R.Client, 3, 3) = R.Ok);
+  ASSERT((R.Next(r, wire, input, part) = R.Data) & (part.start = 2) & (part.count = 3));
+  ASSERT(R.Next(r, wire, input, part) = R.EndOfMessage); ASSERT(R.Next(r, wire, input, part) = R.NeedInput);
+  (* Limits of zero admit empty messages, and control frames do not count. *)
+  F.Hex("8901618100"::bytes, wire, n); Set(input, 0, n); ASSERT(R.Open(r, R.Client, 0, 0) = R.Ok);
+  ASSERT((R.Next(r, wire, input, part) = R.Control) & (R.Kind(r) = R.Ping));
+  ASSERT(R.Next(r, wire, input, part) = R.EndOfMessage);
+  (* The largest limits do not overflow. *)
+  F.Hex("020161807f7fffffffffffffff"::bytes, wire, n); Set(input, 0, n);
+  ASSERT(R.Open(r, R.Client, Max, Max) = R.Ok); ASSERT(R.Next(r, wire, input, part) = R.Data);
+  ASSERT(R.Next(r, wire, input, part) = R.TooLarge)
+END Limits;
+
+PROCEDURE Misuse;
+VAR r: R.Reader; w: W.Writer; key: W.Key; input, part, room: Bytes.Range; n: INTEGER;
+BEGIN
+  Set(input, 0, 0); Set(room, 0, 100);
+  ASSERT((R.Next(r, wire, input, part) = R.InvalidState) & (R.Finish(r) = R.InvalidState));
+  ASSERT((R.Open(r, 0, 1, 1) = R.InvalidRange) & (R.Open(r, 3, 1, 1) = R.InvalidRange));
+  ASSERT((R.Open(r, R.Server, -1, 1) = R.InvalidRange) & (R.Open(r, R.Server, 1, -1) = R.InvalidRange));
+  ASSERT(R.Open(r, R.Client, 9, 9) = R.Ok); Set(input, F.Size, 1);
+  ASSERT((R.Next(r, wire, input, part) = R.InvalidRange) & (input.start = F.Size));
+  (* Nothing is read after a Close. *)
+  F.Hex("88008100"::bytes, wire, n); Set(input, 0, n);
+  ASSERT((R.Next(r, wire, input, part) = R.Control) & (R.Kind(r) = R.Close) & (R.CloseCode(r) = 1005));
+  ASSERT((R.Next(r, wire, input, part) = R.Closed) & (input.start = 2));
+
+  ASSERT(W.Start(w, W.Text, 0, TRUE) = W.InvalidState);
+  ASSERT((W.Open(w, 0) = W.InvalidRange) & (W.Open(w, W.Server) = W.Ok));
+  ASSERT(W.SetKey(w, key) = W.InvalidState); ASSERT(W.Step(w, wire, input, large, room) = W.InvalidState);
+  ASSERT(W.Start(w, W.Continuation, 0, TRUE) = W.InvalidState);
+  ASSERT((W.Start(w, W.Ping, 126, TRUE) = W.InvalidRange) & (W.Start(w, W.Ping, 1, FALSE) = W.InvalidRange));
+  ASSERT((W.Start(w, 3, 0, TRUE) = W.InvalidRange) & (W.Start(w, W.Text, -1, TRUE) = W.InvalidRange));
+  ASSERT(W.Start(w, W.Close, 1, TRUE) = W.InvalidRange);
+  Set(input, 0, 0); ASSERT(W.Start(w, W.Text, 0, FALSE) = W.Ok); ASSERT(W.Start(w, W.Ping, 0, TRUE) = W.InvalidState);
+  ASSERT(W.Step(w, wire, input, large, room) = W.Done); ASSERT(W.Start(w, W.Text, 0, TRUE) = W.InvalidState);
+  ASSERT(W.Start(w, W.Ping, 0, TRUE) = W.Ok); ASSERT(W.Step(w, wire, input, large, room) = W.Done);
+  ASSERT(W.Start(w, W.Continuation, 1, TRUE) = W.Ok); ASSERT(W.Step(w, wire, input, large, room) = W.NeedInput);
+  Set(input, 0, 1); ASSERT(W.Step(w, wire, input, large, room) = W.Done);
+  ASSERT(W.Start(w, W.Close, 0, TRUE) = W.Ok); ASSERT(W.Step(w, wire, input, large, room) = W.Done);
+  ASSERT(W.Start(w, W.Pong, 0, TRUE) = W.Closed);
+  (* One key, one frame. *)
+  ASSERT((W.Open(w, W.Client) = W.Ok) & (W.Start(w, W.Text, 0, TRUE) = W.InvalidState));
+  ASSERT((W.SetKey(w, key) = W.Ok) & (W.Start(w, W.Text, 0, TRUE) = W.Ok));
+  ASSERT(W.Step(w, wire, input, large, room) = W.Done); ASSERT(W.Start(w, W.Text, 0, TRUE) = W.InvalidState)   (* The key is spent. *)
+END Misuse;
+
+(* Headers and masking as tests/oracle has them, whatever the sizes of the buffers, and read back. *)
+PROCEDURE Writing;
+VAR w: W.Writer; r: R.Reader; key: W.Key; mask, want: F.Data; input, room, part: Bytes.Range;
+    i, j, length, m, chunk, window, used, total, status, got: INTEGER;
+BEGIN
+  FOR i := 0 TO F.Heads - 1 DO
+    F.Head(i, length, mask, want, m);
+    FOR j := 0 TO 3 DO key[j] := mask[j] END;
+    FOR j := 0 TO length - 1 DO large[j] := (7 * j + 3) MOD 256 END;
+    FOR chunk := 1 TO 5000 BY 1666 DO
+      FOR window := 1 TO 4000 BY 1333 DO
+        ASSERT((W.Open(w, W.Client) = W.Ok) & (W.SetKey(w, key) = W.Ok));
+        ASSERT(W.Start(w, W.Binary, length, TRUE) = W.Ok); used := 0; total := 0;
+        REPEAT
+          Set(input, used, length - used); Set(room, total, window);
+          IF input.count > chunk THEN input.count := chunk END;
+          IF room.count > LEN(sent) - total THEN room.count := LEN(sent) - total END;
+          status := W.Step(w, large, input, sent, room); used := input.start; total := room.start;
+          ASSERT((status = W.Done) OR (status = W.NeedInput) & (input.count = 0)
+                 OR (status = W.NeedOutput) & (room.count = 0))
+        UNTIL status = W.Done;
+        ASSERT(used = length);
+        FOR j := 0 TO m - 1 DO ASSERT(sent[j] = want[j]) END;
+        ASSERT(R.Open(r, R.Server, Big, Big) = R.Ok); Set(input, 0, total); got := 0;
+        REPEAT
+          status := R.Next(r, sent, input, part);
+          IF status = R.Data THEN
+            FOR j := part.start TO part.start + part.count - 1 DO ASSERT(sent[j] = large[got]); INC(got) END
+          END
+        UNTIL status # R.Data;
+        ASSERT((status = R.EndOfMessage) & (got = length) & (input.count = 0))
+      END
+    END
+  END
+END Writing;
+
+PROCEDURE main(): INTEGER;
+BEGIN Examples; Rules; Limits; Misuse; Sessions; Writing
+RETURN 0 END main;
+END Main.

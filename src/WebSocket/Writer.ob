@@ -1,0 +1,150 @@
+(** Writes the frames of RFC 6455 into buffers of any size, without a heap. Module WebSocket sends whole messages: use this
+    one only if you move the bytes yourself.
+    The statuses and kinds are the numbers that module WebSocket and WebSocket.Reader use too. *)
+MODULE WebSocket.Writer;
+IMPORT S := WebSocket.Internal.Status, Bytes;
+
+CONST
+  (** Done. *)
+  Ok* = S.Ok;
+  (** An argument makes no sense, or a range does not fit its array. Nothing was written. *)
+  InvalidRange* = S.InvalidRange;
+  (** This call does not fit here. Nothing was written. *)
+  InvalidState* = S.InvalidState;
+  (** A Close has been written, and nothing may follow it. *)
+  Closed* = S.Closed;
+  (** From Step: give more of the content. *)
+  NeedInput* = S.NeedInput;
+  (** From Step: send what is in dst, and give new room. *)
+  NeedOutput* = S.NeedOutput;
+  (** From Step: the frame is complete. *)
+  Done* = S.Done;
+  (** For Open: this side is the server. *)
+  Server* = S.Server;
+  (** For Open: this side is the client. *)
+  Client* = S.Client;
+  (** For Start: a message that has begun goes on. *)
+  Continuation* = S.Continuation;
+  (** A kind: a message of text, in UTF-8. *)
+  Text* = S.Text;
+  (** A kind: a message of bytes. *)
+  Binary* = S.Binary;
+  (** A kind: the frame that ends the connection. *)
+  Close* = S.Close;
+  (** A kind: the other side wants a Pong with the same content. *)
+  Ping* = S.Ping;
+  (** A kind: the answer to a Ping. Nobody has to ask for it. *)
+  Pong* = S.Pong;
+  (** The most bytes that a Ping, Pong or Close may hold. *)
+  MaxControl* = S.MaxControl;
+
+TYPE
+     (** Four unpredictable bytes that mask one frame of a client. *)
+     Key* = ARRAY 4 OF BYTE;   (* LIMITS.md#fixed-by-the-standards *)
+     (** The state of one direction of a connection. Open begins it. *)
+     Writer* = RECORD
+       role: INTEGER;
+       keyed, busy, inMessage, closed: BOOLEAN;
+       key: Key; turn: INTEGER;
+       head: ARRAY 14 OF BYTE; at, size, left: INTEGER   (* LIMITS.md#fixed-by-the-standards *)
+     END;
+
+(** Begin a connection. role is the side that writes: a Client masks its frames, a Server does not. Ok, or InvalidRange. *)
+PROCEDURE Open*(VAR w: Writer; role: INTEGER): INTEGER;
+VAR fresh: Writer; status: INTEGER;
+BEGIN
+  IF (role # Server) & (role # Client) THEN status := InvalidRange
+  ELSE w := fresh; w.role := role; status := Ok
+  END
+RETURN status
+END Open;
+
+(** Give the key for the next frame. A client does this before each Start, with new, unpredictable bytes. Each key serves for
+    one frame only. Ok, or InvalidState for a server or in the middle of a frame. *)
+PROCEDURE SetKey*(VAR w: Writer; key: Key): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (w.role # Client) OR w.busy THEN status := InvalidState
+  ELSE w.key := key; w.keyed := TRUE; status := Ok
+  END
+RETURN status
+END SetKey;
+
+PROCEDURE Put(VAR w: Writer; b: INTEGER);
+BEGIN w.head[w.size] := b; INC(w.size)
+END Put;
+
+PROCEDURE PutHead(VAR w: Writer; first, length: INTEGER);
+VAR mask, i: INTEGER;
+BEGIN
+  w.at := 0; w.size := 0; mask := 0;
+  IF w.role = Client THEN mask := 128 END;
+  Put(w, first);
+  IF length < 126 THEN Put(w, mask + length)
+  ELSIF length < 65536 THEN Put(w, mask + 126); Put(w, length DIV 256); Put(w, length MOD 256)
+  ELSE
+    Put(w, mask + 127);
+    FOR i := 7 TO 0 BY -1 DO Put(w, ASR(length, 8 * i) MOD 256) END
+  END;
+  IF w.role = Client THEN
+    FOR i := 0 TO 3 DO Put(w, w.key[i]) END   (* LIMITS.md#fixed-by-the-standards *)
+  END
+END PutHead;
+
+(** Begin a frame of exactly length payload bytes. final is FALSE when Continuation frames follow. You vouch that text is
+    UTF-8 and that a Close begins with a valid code. Ok, InvalidRange, InvalidState if a frame is not finished, the key is
+    missing or the order of the kinds is wrong, or Closed after a Close. *)
+PROCEDURE Start*(VAR w: Writer; kind, length: INTEGER; final: BOOLEAN): INTEGER;
+VAR status, first: INTEGER; control: BOOLEAN;
+BEGIN
+  control := (kind = Close) OR (kind = Ping) OR (kind = Pong); status := Ok;
+  IF (length < 0) OR ~control & (kind # Continuation) & (kind # Text) & (kind # Binary)
+     OR control & (~final OR (length > MaxControl)) OR (kind = Close) & (length = 1) THEN
+    status := InvalidRange
+  ELSIF w.closed THEN status := Closed
+  ELSIF (w.role = 0) OR w.busy OR (w.role = Client) & ~w.keyed
+        OR ~control & (w.inMessage # (kind = Continuation)) THEN status := InvalidState
+  ELSE
+    first := kind;
+    IF final THEN INC(first, 128) END;
+    PutHead(w, first, length);
+    w.keyed := FALSE; w.busy := TRUE; w.left := length; w.turn := 0;
+    IF kind = Close THEN w.closed := TRUE
+    ELSIF ~control THEN w.inMessage := ~final
+    END
+  END
+RETURN status
+END Start;
+
+(** Write the frame from src[input] into dst[room], and move both ranges past what was used. NeedInput: give more of the
+    payload. NeedOutput: send what is in dst and give new room. Done: the frame is complete, and input starts at the first
+    byte after its payload. InvalidRange or InvalidState: nothing was written. *)
+PROCEDURE Step*(VAR w: Writer; src: ARRAY OF BYTE; VAR input: Bytes.Range;
+                VAR dst: ARRAY OF BYTE; VAR room: Bytes.Range): INTEGER;
+VAR status, i, n, from, to, turn: INTEGER; key: Key;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), input.start, input.count)
+     OR ~Bytes.ValidRange(LEN(dst), room.start, room.count) THEN status := InvalidRange
+  ELSIF ~w.busy THEN status := InvalidState
+  ELSE
+    WHILE (w.at < w.size) & (room.count > 0) DO
+      dst[room.start] := w.head[w.at]; INC(w.at); INC(room.start); DEC(room.count)
+    END;
+    IF w.at = w.size THEN
+      n := w.left; IF n > input.count THEN n := input.count END; IF n > room.count THEN n := room.count END;
+      from := input.start; to := room.start;
+      IF w.role = Client THEN
+        key := w.key; turn := w.turn;
+        FOR i := 0 TO n - 1 DO dst[to + i] := ORD(BITS(src[from + i]) / BITS(key[turn])); turn := (turn + 1) MOD 4 END;
+        w.turn := turn
+      ELSE FOR i := 0 TO n - 1 DO dst[to + i] := src[from + i] END END;
+      DEC(w.left, n); INC(input.start, n); DEC(input.count, n); INC(room.start, n); DEC(room.count, n)
+    END;
+    IF (w.at = w.size) & (w.left = 0) THEN w.busy := FALSE; status := Done
+    ELSIF room.count = 0 THEN status := NeedOutput
+    ELSE status := NeedInput
+    END
+  END
+RETURN status
+END Step;
+END WebSocket.Writer.

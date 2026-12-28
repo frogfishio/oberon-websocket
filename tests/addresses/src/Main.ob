@@ -1,0 +1,56 @@
+MODULE Main;
+(* A program that asks with @oberon/http and talks with this library must reach the same server for the same address. Each text here goes to
+   both, once behind http and ws, and once behind https and wss. Both refuse it, or both send the same Host and the same target. *)
+IMPORT H := WebSocket.Handshake, Link := HTTP.Internal.Link, Text;
+
+VAR both, none: INTEGER;
+
+(* What the client of @oberon/http sends, or "refused". *)
+PROCEDURE Asked(url: STRING): STRING;
+VAR place: Link.Place; result: STRING;
+BEGIN
+  IF Link.Parse(url, place) = Link.Ok THEN result := place.host + " " + place.target ELSE result := "refused" END
+RETURN result
+END Asked;
+
+(* The same from the request for a WebSocket. *)
+PROCEDURE Opened(url: STRING): STRING;
+VAR nonce: H.Nonce; request, line, rest, host, result: STRING;
+BEGIN
+  IF H.Ask(url, "", "", nonce, request) = H.Ok THEN
+    ASSERT(Text.Cut(request, "\r\n", line, rest) & Text.RemovePrefix(line, "GET ", line) & Text.RemoveSuffix(line, " HTTP/1.1", line));
+    ASSERT(Text.Cut(rest, "\r\n", host, rest) & Text.RemovePrefix(host, "Host: ", host)); result := host + " " + line
+  ELSE result := "refused" END
+RETURN result
+END Opened;
+
+PROCEDURE Same(rest: STRING);
+VAR first, second: STRING;
+BEGIN
+  first := Asked("http" + rest); ASSERT(Opened("ws" + rest) = first); ASSERT(Opened("WS" + rest) = first);
+  second := Asked("https" + rest); ASSERT(Opened("wss" + rest) = second);
+  IF first = "refused" THEN INC(none); ASSERT(second = first) ELSE INC(both); ASSERT(second # "refused") END
+END Same;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Same("://a.example"); Same("://a.example/"); Same("://a.example/x/y?z=1&b=%20"); Same("://a.example?z"); Same("://a.example/?"); Same("://A.Example/X"); Same("://a.example."); Same("://my_service:8080/");
+  Same("://a:80"); Same("://a:443"); Same("://a:0080/"); Same("://a:/"); Same("://a:1"); Same("://a:65535"); Same("://[::1]"); Same("://[::1]:80/x"); Same("://[::1]:443/x"); Same("://[::ffff:127.0.0.1]:81/"); Same("://[v1.x]/"); Same("://2130706433/"); Same("://127.1/"); Same("://a!$&'()*+,;=b/");
+  Same("://a/../b/./c"); Same("://a//b.example/"); Same("://a/%2e%2e/%2F"); Same("://a/@b.example"); Same("://a/x:80"); Same("://a?@b.example"); Same("://a/~!$&'()*+,;=:@");
+  ASSERT((both = 29) & (none = 0));
+
+  (* No host, or none that everybody reads in the same way. *)
+  Same(""); Same(":"); Same("://"); Same(":///"); Same(":a.example"); Same(":/a.example"); Same(":///a.example"); Same("://:80/"); Same("://?x"); Same("://%61.example/"); Same("://a%2Fb.example/"); Same("://a.example%00.b/"); Same("://a%"); Same("://a%4g/");
+  (* A user in front, and what looks like one. *)
+  Same("://u@a.example/"); Same("://u:p@a.example/"); Same("://@a.example/"); Same("://a.example@b.example/"); Same("://a.example:80@b.example/"); Same("://a@b@c/"); Same("://[::1]@a/");
+  Same("://a.example\\@b.example/"); Same("://a.example\\b"); Same(":\\\\a.example/"); Same("://a.example\t/"); Same("://a b/"); Same("://a.example\r\nX: y"); Same("://a.example/\r\nX: y"); Same("://a.example/\u{0}"); Same("://caf\u{E9}.example/"); Same("://a\u{FF0F}b/"); Same("://a/\u{E9}"); Same("://a/b c");
+  Same("://a:0/"); Same("://a:65536/"); Same("://a:99999999999999999999/"); Same("://a:+80/"); Same("://a:-1/"); Same("://a:8x/"); Same("://a:80:80/"); Same("://a: 80/"); Same("://a:%38/");
+  Same("://[]/"); Same("://[::1/"); Same("://[::1]x/"); Same("://[::1]80/"); Same("://[a]/"); Same("://[1::2::3]/"); Same("://[::1%25lo]/"); Same("://[::1%lo]/"); Same("://::1/"); Same("://a]/"); Same("://[[::1]]/"); Same("://a/%"); Same("://a/%2"); Same("://a/\"");
+  ASSERT((both = 29) & (none = 56));
+
+  (* Where the two differ on purpose. RFC 6455 allows no part after #. And the client of http escapes what people paste, here you do. *)
+  ASSERT((Asked("http://a/x#y") = "a /x") & (Opened("ws://a/x#y") = "refused"));
+  ASSERT((Asked("http://a/?f[x]=1") = "a /?f%5Bx%5D=1") & (Opened("ws://a/?f[x]=1") = "refused") & (Opened("ws://a/?f%5Bx%5D=1") = "a /?f%5Bx%5D=1"))
+RETURN 0
+END main;
+END Main.

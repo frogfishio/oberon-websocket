@@ -1,0 +1,319 @@
+(** Reads the frames of RFC 6455 from bytes that arrive in pieces of any size, without a heap. Module WebSocket gives whole
+    messages: use this one only if you move the bytes yourself.
+    The statuses and kinds are the numbers that module WebSocket and WebSocket.Writer use too. *)
+MODULE WebSocket.Reader;
+IMPORT S := WebSocket.Internal.Status, Bytes, U := Text.UTF8;
+
+CONST
+  (** Done. *)
+  Ok* = S.Ok;
+  (** An argument makes no sense, or a range does not fit its array. *)
+  InvalidRange* = S.InvalidRange;
+  (** Open was not called. *)
+  InvalidState* = S.InvalidState;
+  (** From Next: everything was read. Call it again when more has arrived. *)
+  NeedInput* = S.NeedInput;
+  (** From Next: part has content of a message, and there may be more of it. *)
+  Data* = S.Data;
+  (** From Next: the message is complete. *)
+  EndOfMessage* = S.EndOfMessage;
+  (** From Next: a Ping, Pong or Close has arrived. See Kind and ReadControl. *)
+  Control* = S.Control;
+  (** From Next: a Close was read before, and nothing after it counts. *)
+  Closed* = S.Closed;
+  (** From Finish: the connection ended without a Close. *)
+  Truncated* = S.Truncated;
+  (** The other side breaks the rules of RFC 6455. End the connection. *)
+  ProtocolError* = S.ProtocolError;
+  (** A text is not UTF-8. End the connection. *)
+  InvalidText* = S.InvalidText;
+  (** A frame is over maxFrame, or a message over maxMessage. End the connection. *)
+  TooLarge* = S.TooLarge;
+  (** For Open: this side is the server. *)
+  Server* = S.Server;
+  (** For Open: this side is the client. *)
+  Client* = S.Client;
+  (** A kind: a message of text, in UTF-8. *)
+  Text* = S.Text;
+  (** A kind: a message of bytes. *)
+  Binary* = S.Binary;
+  (** A kind: the frame that ends the connection. *)
+  Close* = S.Close;
+  (** A kind: the other side wants a Pong with the same content. *)
+  Ping* = S.Ping;
+  (** A kind: the answer to a Ping. Nobody has to ask for it. *)
+  Pong* = S.Pong;
+  (** The most bytes that a Ping, Pong or Close may hold. *)
+  MaxControl* = S.MaxControl;
+
+      Unopened = 0; InHead = 1; InBody = 2; AtEnd = 3; Finished = 4; Failing = 5;
+
+TYPE
+     (** Room for the content of a Ping, Pong or Close. *)
+     Payload* = ARRAY MaxControl OF BYTE;
+     Mask = ARRAY 4 OF BYTE;   (* LIMITS.md#fixed-by-the-standards *)
+     (** The state of one direction of a connection. Open begins it. *)
+     Reader* = RECORD
+       role, maxFrame, maxMessage, state: INTEGER;
+       offset, errorAt, failure: INTEGER;
+       (* The frame being read. need is the size of its header as far as it is known. *)
+       opcode, have, need, length, left, turn: INTEGER;
+       final, masked: BOOLEAN;
+       key: Mask;
+       (* The message being read: 0 when there is none. *)
+       message, total, event: INTEGER;
+       (* An incomplete UTF-8 sequence at the end of the text so far. *)
+       carry: ARRAY 4 OF BYTE; held: INTEGER;   (* LIMITS.md#fixed-by-the-standards *)
+       control: Payload; size: INTEGER
+     END;
+
+(** Begin a connection. role is the side that reads: a Server accepts only masked frames, a Client only unmasked ones.
+    maxFrame and maxMessage are the most bytes of content that one frame and one message may have. Ok, or InvalidRange. *)
+PROCEDURE Open*(VAR r: Reader; role, maxFrame, maxMessage: INTEGER): INTEGER;
+VAR fresh: Reader; status: INTEGER;
+BEGIN
+  IF ((role # Server) & (role # Client)) OR (maxFrame < 0) OR (maxMessage < 0) THEN status := InvalidRange
+  ELSE
+    r := fresh; r.role := role; r.maxFrame := maxFrame; r.maxMessage := maxMessage;
+    r.state := InHead; r.need := 2; r.errorAt := -1; status := Ok
+  END
+RETURN status
+END Open;
+
+PROCEDURE Fail(VAR r: Reader; status, at: INTEGER): INTEGER;
+BEGIN r.state := Failing; r.failure := status; r.errorAt := at
+RETURN status
+END Fail;
+
+(* Everything that the first byte alone can break. *)
+PROCEDURE First(VAR r: Reader; b: INTEGER): INTEGER;
+VAR ok: BOOLEAN; status: INTEGER;
+BEGIN
+  r.final := b >= 128; r.opcode := b MOD 16;
+  IF b DIV 16 MOD 8 # 0 THEN ok := FALSE
+  ELSIF r.opcode = S.Continuation THEN ok := r.message # 0
+  ELSIF (r.opcode = Text) OR (r.opcode = Binary) THEN ok := r.message = 0
+  ELSE ok := (r.opcode >= Close) & (r.opcode <= Pong) & r.final
+  END;
+  IF ok THEN status := NeedInput ELSE status := Fail(r, ProtocolError, r.offset) END
+RETURN status
+END First;
+
+PROCEDURE Second(VAR r: Reader; b: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  r.masked := b >= 128; r.length := b MOD 128; status := NeedInput;
+  IF (r.masked # (r.role = Server)) OR ((r.opcode >= Close) & (r.length > MaxControl)) THEN
+    status := Fail(r, ProtocolError, r.offset)
+  ELSIF r.length = 126 THEN r.need := 4
+  ELSIF r.length = 127 THEN r.need := 10
+  END;
+  IF r.masked THEN INC(r.need, 4) END
+RETURN status
+END Second;
+
+(* The bytes of an extended length, most significant first. *)
+PROCEDURE Extend(VAR r: Reader; b, last: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := NeedInput;
+  IF r.have = 2 THEN r.length := 0 END;
+  IF (last = 9) & (r.have = 2) & (b >= 128) THEN status := Fail(r, ProtocolError, r.offset)
+  ELSE
+    r.length := r.length * 256 + b;
+    IF (r.have = last) & ((r.length < 126) OR (last = 9) & (r.length < 65536)) THEN   (* LIMITS.md#fixed-by-the-standards *)
+      status := Fail(r, ProtocolError, r.offset)
+    END
+  END
+RETURN status
+END Extend;
+
+(* The payload is complete. *)
+PROCEDURE EndFrame(VAR r: Reader): INTEGER;
+VAR status, at: INTEGER; reason: Bytes.Range;
+BEGIN
+  r.state := InHead; r.have := 0; r.need := 2; status := NeedInput;
+  IF r.opcode >= Close THEN
+    r.size := r.length; r.event := r.opcode; status := Control;
+    IF r.opcode = Close THEN
+      r.state := Finished;
+      IF r.size >= 2 THEN   (* LIMITS.md#fixed-by-the-standards *)
+        reason.start := 2; reason.count := r.size - 2;   (* LIMITS.md#fixed-by-the-standards *)
+        IF ~S.ValidCode(r.control[0] * 256 + r.control[1]) THEN
+          status := Fail(r, ProtocolError, r.offset - r.size)
+        ELSIF U.Validate(r.control, reason, at) # U.Ok THEN
+          status := Fail(r, InvalidText, r.offset - r.size + at)
+        END
+      ELSIF r.size = 1 THEN status := Fail(r, ProtocolError, r.offset - 1)
+      END
+    END
+  ELSIF r.final THEN
+    IF r.held > 0 THEN status := Fail(r, InvalidText, r.offset)
+    ELSE r.event := r.message; r.message := 0; r.total := 0; status := EndOfMessage
+    END
+  END
+RETURN status
+END EndFrame;
+
+(* The header is complete. Check the limits before any byte of the payload is looked at. *)
+PROCEDURE EndHead(VAR r: Reader): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := NeedInput; r.left := r.length; r.turn := 0;
+  IF r.opcode < Close THEN
+    IF (r.length > r.maxFrame) OR (r.length > r.maxMessage - r.total) THEN
+      status := Fail(r, TooLarge, r.offset - 1)
+    ELSE
+      INC(r.total, r.length);
+      IF r.opcode # S.Continuation THEN r.message := r.opcode END
+    END
+  END;
+  IF status = NeedInput THEN
+    IF r.length = 0 THEN status := EndFrame(r) ELSE r.state := InBody END
+  END
+RETURN status
+END EndHead;
+
+PROCEDURE HeadByte(VAR r: Reader; b: INTEGER): INTEGER;
+VAR status, extended: INTEGER;
+BEGIN
+  extended := r.need; status := NeedInput;
+  IF r.masked & (r.have >= 2) THEN DEC(extended, 4) END;   (* LIMITS.md#fixed-by-the-standards *)
+  IF r.have = 0 THEN r.masked := FALSE; status := First(r, b)
+  ELSIF r.have = 1 THEN status := Second(r, b)
+  ELSIF r.have < extended THEN status := Extend(r, b, extended - 1)
+  ELSE r.key[r.have - extended] := b
+  END;
+  INC(r.have); INC(r.offset);
+  IF (status = NeedInput) & (r.have = r.need) THEN status := EndHead(r) END
+RETURN status
+END HeadByte;
+
+(* Check text that may begin and end inside a character. Return the index of the fault, or -1. *)
+PROCEDURE Check(VAR r: Reader; data: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR rest, whole: Bytes.Range; status, scalar, fault: INTEGER;
+BEGIN
+  rest := part; fault := -1;
+  WHILE (r.held > 0) & (rest.count > 0) & (fault < 0) DO
+    r.carry[r.held] := data[rest.start]; INC(r.held);
+    whole.start := 0; whole.count := r.held; status := U.Next(r.carry, whole, scalar);
+    IF status = U.Ok THEN r.held := 0
+    ELSIF status # U.NeedMore THEN fault := rest.start
+    END;
+    INC(rest.start); DEC(rest.count)
+  END;
+  status := U.Ok;
+  WHILE (fault < 0) & (rest.count > 0) & (status = U.Ok) DO status := U.Next(data, rest, scalar) END;
+  IF (fault < 0) & (rest.count > 0) THEN
+    IF status = U.NeedMore THEN
+      ASSERT(Bytes.Copy(data, rest.start, rest.count, r.carry, 0)); r.held := rest.count
+    ELSE fault := rest.start
+    END
+  END
+RETURN fault
+END Check;
+
+PROCEDURE Body(VAR r: Reader; VAR data: ARRAY OF BYTE; VAR input, part: Bytes.Range): INTEGER;
+VAR here: Bytes.Range; i, turn, fault, status: INTEGER; key: Mask;
+BEGIN
+  here.start := input.start; here.count := input.count;
+  IF here.count > r.left THEN here.count := r.left END;
+  IF r.masked THEN
+    key := r.key; turn := r.turn;    (* in variables of its own the loop is ten times as fast *)
+    FOR i := here.start TO here.start + here.count - 1 DO data[i] := ORD(BITS(data[i]) / BITS(key[turn])); turn := (turn + 1) MOD 4 END;
+    r.turn := turn
+  END;
+  INC(input.start, here.count); DEC(input.count, here.count);
+  fault := -1; status := NeedInput;
+  IF r.opcode >= Close THEN
+    ASSERT(Bytes.Copy(data, here.start, here.count, r.control, r.length - r.left))
+  ELSIF r.message = Text THEN fault := Check(r, data, here)
+  END;
+  DEC(r.left, here.count);
+  IF fault >= 0 THEN status := Fail(r, InvalidText, r.offset + (fault - here.start)) END;
+  INC(r.offset, here.count);
+  IF fault >= 0 THEN (* Nothing of this piece is delivered. *)
+  ELSIF r.opcode >= Close THEN
+    IF r.left = 0 THEN status := EndFrame(r) END
+  ELSIF (r.left = 0) & r.final & (r.held > 0) THEN status := Fail(r, InvalidText, r.offset)
+  ELSE
+    part := here; r.event := r.message; status := Data;
+    IF r.left = 0 THEN r.state := AtEnd END
+  END
+RETURN status
+END Body;
+
+(** Read from data[input] and move input past what was used. Call again until the status is NeedInput, and then with new
+    bytes. Data: part is the next unmasked piece of a message, inside data, which is changed in place. Text is valid as far as
+    it goes. EndOfMessage: the message is complete. Control: a Ping, Pong or Close has arrived, see Kind and ReadControl.
+    Closed: a Close has been read before. InvalidRange: input does not fit data. InvalidState: Open was not called.
+    ProtocolError, InvalidText and TooLarge stay: end the connection. *)
+PROCEDURE Next*(VAR r: Reader; VAR data: ARRAY OF BYTE; VAR input, part: Bytes.Range): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(data), input.start, input.count) THEN status := InvalidRange
+  ELSIF r.state = Unopened THEN status := InvalidState
+  ELSIF r.state = Finished THEN status := Closed
+  ELSIF r.state = Failing THEN status := r.failure
+  ELSE
+    status := NeedInput;
+    IF r.state = AtEnd THEN status := EndFrame(r) END;
+    WHILE (status = NeedInput) & (input.count > 0) DO
+      IF r.state = InHead THEN
+        status := HeadByte(r, data[input.start]); INC(input.start); DEC(input.count)
+      ELSE status := Body(r, data, input, part)
+      END
+    END
+  END
+RETURN status
+END Next;
+
+(** Say that there is no more input. Ok only after a Close frame, Truncated if the connection ended without one, or the
+    failure that came before. *)
+PROCEDURE Finish*(VAR r: Reader): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.state = Unopened THEN status := InvalidState
+  ELSIF r.state = Finished THEN status := Ok
+  ELSIF r.state = Failing THEN status := r.failure
+  ELSE status := Fail(r, Truncated, r.offset)
+  END
+RETURN status
+END Finish;
+
+(** Whether a message or a frame has begun to arrive and is not complete. *)
+PROCEDURE HasBegun*(r: Reader): BOOLEAN;
+RETURN (r.state = InBody) OR (r.state = InHead) & ((r.have > 0) OR (r.message # 0))
+END HasBegun;
+
+(** After Data and EndOfMessage: Text or Binary. After Control: Ping, Pong or Close. *)
+PROCEDURE Kind*(r: Reader): INTEGER;
+RETURN r.event
+END Kind;
+
+(** Copy the content of the last Control to payload, and give its size. That of a Close starts with its code. *)
+PROCEDURE ReadControl*(r: Reader; VAR payload: Payload): INTEGER;
+BEGIN payload := r.control
+RETURN r.size
+END ReadControl;
+
+(** The code of the Close frame, 1005 if the frame had none, and 1006 if there was no Close frame. *)
+PROCEDURE CloseCode*(r: Reader): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF r.state # Finished THEN code := S.NoClose
+  ELSIF r.size = 0 THEN code := S.NoCode
+  ELSE code := r.control[0] * 256 + r.control[1]
+  END
+RETURN code
+END CloseCode;
+
+(** After a failure, the offset over all input where it was noticed. Otherwise -1. *)
+PROCEDURE ErrorAt*(r: Reader): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  at := -1;
+  IF r.state = Failing THEN at := r.errorAt END
+RETURN at
+END ErrorAt;
+END WebSocket.Reader.

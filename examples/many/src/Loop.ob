@@ -1,0 +1,168 @@
+(* An echo server for many visitors at once, in one process and one loop. Nothing in it waits for one visitor: who says nothing, sends
+   half a request or half a message, reads no answer or does not hang up takes one place until his time is over, and holds up nobody. *)
+MODULE Loop;
+IMPORT WebSocket, Handshake := WebSocket.Handshake, E := Host.Events, S := Net.Status, IP := Net.IP, TCP := Net.TCP, Managed := Bytes.Managed,
+  Bytes, IO, Text, Time;
+
+CONST
+  Places = 1000; Door = 1;
+  Burst = 256;             (* events before it is the turn of those who have more *)
+  HeadMillis = 5000;       (* for the request, from the connection to its last byte *)
+  IdleMillis = 600000;     (* without a message *)
+  ShutMillis = 100;        (* the door, when the system lets nobody else in *)
+  AtTheDoor = 128;         (* as many may wait there. So many have their turn at once, and so many in a row may have hung up before it is no accident *)
+
+TYPE
+  Visitor = POINTER TO RECORD
+    stream: TCP.Stream; head: ARRAY Handshake.MaxHead OF BYTE; count: INTEGER;     (* before the handshake *)
+    isOpen: BOOLEAN; ws: WebSocket.Socket;                                         (* after it *)
+    hasMore: BOOLEAN; due: Time.Instant                                            (* for the request, and then for the next message *)
+  END;
+  Server* = RECORD
+    listener: TCP.Listener; events: E.Handle; origins: STRING; settings: WebSocket.Settings;
+    visitors: ARRAY Places OF Visitor; hasMore, isShut: BOOLEAN; sweep, reopen: Time.Instant;
+    called, leavers: INTEGER          (* from the door in this turn, whether they came in or had left. Who had left in a row, since somebody came in, nobody was there or the door was shut *)
+  END;
+
+PROCEDURE SetDue(VAR due: Time.Instant; millis: INTEGER);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN Time.Now(clock, now); ASSERT(Time.Milliseconds(millis, delay)); ASSERT(Time.Deadline(now, delay, due))
+END SetDue;
+
+PROCEDURE IsOver(due: Time.Instant): BOOLEAN;
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now)
+RETURN Time.Expired(now, due)
+END IsOver;
+
+(* On this computer only. FALSE if the system refuses, mostly because the port is taken. *)
+PROCEDURE Open*(VAR s: Server; port: INTEGER; origins: STRING): BOOLEAN;
+VAR here: IP.Endpoint;
+BEGIN
+  ASSERT(Handshake.ValidPolicy(origins, "")); s.origins := origins; SetDue(s.sweep, 1000);
+  s.settings.timeoutMillis := 5000; s.settings.closeMillis := 2000
+RETURN IP.ParseEndpoint("127.0.0.1:" + Text.FromInt(port), here) & (TCP.Listen(s.listener, here, AtTheDoor) = IO.Ok)
+  & (S.FromHost(E.Create(s.events)) = IO.Ok) & (TCP.WatchListener(s.events, s.listener, Door) = IO.Ok)
+END Open;
+
+PROCEDURE Port*(VAR s: Server): INTEGER;
+VAR port: INTEGER;
+BEGIN ASSERT(TCP.Port(s.listener, port) = IO.Ok)
+RETURN port
+END Port;
+
+(* Before the handshake. After it the library closes the stream. *)
+PROCEDURE Leave(VAR v: Visitor);
+VAR ignored: INTEGER;
+BEGIN ignored := TCP.Close(v.stream); FREE(v)
+END Leave;
+
+(* Without a file handle left Accept fails, and some systems, such as Linux, leave the visitor at the door and tell of him again and again.
+   Then nobody looks at the door for a moment, or this loop would turn without rest. *)
+PROCEDURE Shut(VAR s: Server);
+VAR ignored: INTEGER;
+BEGIN s.isShut := TRUE; SetDue(s.reopen, ShutMillis); ignored := TCP.UnwatchListener(s.events, s.listener)
+END Shut;
+
+PROCEDURE Reopen(VAR s: Server);
+BEGIN IF TCP.WatchListener(s.events, s.listener, Door) = IO.Ok THEN s.isShut := FALSE ELSE SetDue(s.reopen, ShutMillis) END
+END Reopen;
+
+PROCEDURE HasHandles(): BOOLEAN;
+VAR probe: E.Handle; has: BOOLEAN; ignored: INTEGER;
+BEGIN has := S.FromHost(E.Create(probe)) = IO.Ok; IF has THEN ignored := E.Close(probe) END
+RETURN has
+END HasHandles;
+
+(* Accept fails in the same way for a visitor who hung up before he was let in, at least on macOS, and for a system without room. The first one
+   may not hold up the others, and the second needs a rest. So after a failure the system is asked for a file handle. If it has one, that
+   visitor is gone and the next one has his turn. Only a lack of memory looks the same and stays: nobody goes on for ever. If the
+   system turns each visitor away as he comes, he seems to have left. Nobody tells of any of this: a server of your own should count such failures or
+   write them down. A status of its own from Net.TCP would make the question needless. *)
+PROCEDURE LetIn(VAR s: Server);
+VAR v: Visitor; i, code: INTEGER; isLack: BOOLEAN;
+BEGIN
+  IF ~s.isShut & (s.called < AtTheDoor) THEN
+    REPEAT
+      NEW(v); code := TCP.Accept(s.listener, v.stream); IF code # IO.WouldBlock THEN INC(s.called) END;
+      IF code = IO.WouldBlock THEN s.leavers := 0; FREE(v)
+      ELSIF code # IO.Ok THEN INC(s.leavers); isLack := (s.leavers > AtTheDoor) OR ~HasHandles(); FREE(v)
+      ELSE
+        s.leavers := 0; i := 0; WHILE (i < Places) & (s.visitors[i] # NIL) DO INC(i) END; SetDue(v.due, HeadMillis);
+        IF i = Places THEN Leave(v) ELSIF TCP.Watch(s.events, v.stream, TCP.Readable, Door + 1 + i) = IO.Ok THEN s.visitors[i] := v ELSE Leave(v) END
+      END
+    UNTIL (code = IO.WouldBlock) OR isLack OR (s.called >= AtTheDoor);
+    IF isLack THEN s.leavers := 0; Shut(s) END
+  END
+END LetIn;
+
+(* A few hundred bytes fit into any new connection at once. *)
+PROCEDURE Say(VAR stream: TCP.Stream; text: STRING): BOOLEAN;
+VAR data: ARRAY 1024 OF BYTE; i, sent: INTEGER;
+BEGIN
+  IF LEN(text) <= LEN(data) THEN FOR i := 0 TO LEN(text) - 1 DO data[i] := ORD(text[i]) END; ASSERT(TCP.WriteSome(stream, data, 0, LEN(text), sent) # IO.InvalidRange) END
+RETURN sent = LEN(text)
+END Say;
+
+(* Read what there is of the request. FALSE if the visitor has to go. *)
+PROCEDURE Hear(VAR s: Server; place: INTEGER; v: Visitor): BOOLEAN;
+VAR i, code, status, n: INTEGER; stays: BOOLEAN; head, rest: BYTES; after: Bytes.Range; agreed: Handshake.Agreement;
+BEGIN
+  code := TCP.ReadSome(v.stream, v.head, v.count, LEN(v.head) - v.count, n); i := v.count; INC(v.count, n);
+  (* Look only at what is new: a stranger can send the head byte by byte. *)
+  WHILE (i < v.count) & ~((v.head[i] = 10) & (i >= 3) & (v.head[i - 1] = 13) & (v.head[i - 2] = 10)) DO INC(i) END;
+  IF i < v.count THEN
+    ASSERT(Managed.Freeze(v.head, v.count, head) = Managed.Ok); status := Handshake.Answer(head, s.origins, "", agreed);
+    IF status # Handshake.Ok THEN stays := Say(v.stream, Handshake.Refusal(status)) & FALSE
+    ELSE
+      after.start := agreed.used; after.count := v.count - agreed.used; ASSERT(Managed.FreezeRange(v.head, v.count, after, rest) = Managed.Ok);
+      v.isOpen := Say(v.stream, agreed.response) & (WebSocket.AttachToLoop(v.ws, v.stream, rest, s.settings) = WebSocket.Ok);
+      SetDue(v.due, IdleMillis); stays := v.isOpen & (WebSocket.Watch(v.ws, s.events, Door + 1 + place) = WebSocket.Ok)
+    END
+  ELSE stays := ((code = IO.Ok) OR (code = IO.WouldBlock)) & (v.count < LEN(v.head)) END
+RETURN stays
+END Hear;
+
+(* Answer one message, if a whole one is there, and move everything on. FALSE if the connection has ended. *)
+PROCEDURE Talk(VAR s: Server; v: Visitor): BOOLEAN;
+VAR message: WebSocket.Message; status: INTEGER; stays: BOOLEAN;
+BEGIN
+  status := WebSocket.Receive(v.ws, message);
+  IF status = WebSocket.Ok THEN
+    SetDue(v.due, IdleMillis);
+    IF message.kind = WebSocket.Text THEN status := WebSocket.SendText(v.ws, message.text) ELSE status := WebSocket.SendBytes(v.ws, message.data) END
+  ELSIF IsOver(v.due) THEN status := WebSocket.Close(v.ws, WebSocket.GoingAway, "") END;
+  (* Whatever went wrong above, Advance knows it. *)
+  stays := WebSocket.Advance(v.ws);
+  v.hasMore := stays & WebSocket.HasMore(v.ws); s.hasMore := s.hasMore OR v.hasMore
+RETURN stays
+END Talk;
+
+PROCEDURE Serve(VAR s: Server; place: INTEGER);
+VAR v: Visitor; stays: BOOLEAN;
+BEGIN
+  v := s.visitors[place];
+  IF v # NIL THEN
+    stays := v.isOpen OR Hear(s, place, v); IF v.isOpen THEN stays := stays & Talk(s, v) ELSE stays := stays & ~IsOver(v.due) END;
+    IF ~stays THEN s.visitors[place] := NIL; Leave(v) END
+  END
+END Serve;
+
+(* Wait this long for something to do, and do it. FALSE if the system cannot wait. *)
+PROCEDURE Turn*(VAR s: Server; millis: INTEGER): BOOLEAN;
+VAR i, count, code, token, flags: INTEGER; v: Visitor;
+BEGIN
+  IF s.isShut THEN IF IsOver(s.reopen) THEN Reopen(s) ELSIF millis > ShutMillis THEN millis := ShutMillis END END;
+  IF s.hasMore THEN millis := 0 END;
+  (* Take what is there before the round below, or who comes last waits for a whole round for each of the others. *)
+  count := 0; s.called := 0;
+  REPEAT
+    code := S.FromHost(E.Wait(s.events, millis, token, flags)); INC(count); millis := 0;
+    IF code = IO.Ok THEN LetIn(s); IF token # Door THEN Serve(s, token - Door - 1) END END    (* few fit before the door, so look there each time *)
+  UNTIL (code # IO.Ok) OR (count = Burst);
+  IF s.hasMore THEN s.hasMore := FALSE; FOR i := 0 TO Places - 1 DO v := s.visitors[i]; IF v # NIL THEN IF v.hasMore THEN Serve(s, i) END END END END;
+  (* Once a second for everybody, because no event tells that a time is over. *)
+  IF IsOver(s.sweep) THEN SetDue(s.sweep, 1000); FOR i := 0 TO Places - 1 DO Serve(s, i) END END
+RETURN (code = IO.Ok) OR (code = IO.WouldBlock)
+END Turn;
+END Loop.

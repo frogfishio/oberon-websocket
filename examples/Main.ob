@@ -1,0 +1,46 @@
+MODULE Main;
+(* An echo server for one visitor. To have a visitor, it starts itself again as the client. *)
+IMPORT WebSocket, IO, IO.Console, Net.IP, Net.TCP, Process, Process.Children, Text;
+
+PROCEDURE Serve(VAR stream: TCP.Stream);
+VAR ws: WebSocket.Socket; message: WebSocket.Message; status: INTEGER;
+BEGIN
+  status := WebSocket.Accept(ws, stream, "https://example.com " + WebSocket.NoOrigin);
+  WHILE status = WebSocket.Ok DO
+    status := WebSocket.Receive(ws, message);
+    IF status = WebSocket.Ok THEN status := WebSocket.SendText(ws, "You said: " + message.text) END
+  END;
+  ASSERT(Console.PrintLine("Server: " + WebSocket.Describe(status)) = IO.Ok);
+  ASSERT((status = WebSocket.Closed) & (WebSocket.CloseCode(ws) = WebSocket.Normal))
+END Serve;
+
+PROCEDURE Visit(port: STRING);
+VAR ws: WebSocket.Socket; message: WebSocket.Message; stream: TCP.Stream; server: IP.Endpoint;
+    status: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, server));
+  status := TCP.Connect(stream, server); ASSERT((status = IO.Ok) OR (status = IO.WouldBlock));
+  ASSERT(WebSocket.Connect(ws, stream, "ws://localhost:" + port + "/") = WebSocket.Ok);
+  ASSERT(WebSocket.SendText(ws, "Hello") = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, message) = WebSocket.Ok);
+  ASSERT(Console.PrintLine("Client: " + message.text) = IO.Ok);
+  ASSERT(message.text = "You said: Hello");
+  ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Ok)
+END Visit;
+
+PROCEDURE main(): INTEGER;
+VAR listener: TCP.Listener; stream: TCP.Stream; here: IP.Endpoint; port: INTEGER;
+    child: Children.Child; outcome: Children.Outcome; program: STRING; args: ARRAY 1 OF STRING;
+BEGIN
+  IF Process.Argument(0, args[0]) = Process.Ok THEN Visit(args[0])
+  ELSE
+    ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); ASSERT(TCP.Listen(listener, here, 8) = IO.Ok);
+    ASSERT(TCP.Port(listener, port) = IO.Ok); args[0] := Text.FromInt(port);
+    ASSERT(Process.ProgramName(program) = Process.Ok);
+    ASSERT(Children.Start(child, program, args, 1) = Children.Ok);
+    ASSERT(WebSocket.NextStream(listener, stream, 10000) = WebSocket.Ok); Serve(stream);
+    ASSERT(Children.Wait(child, 10000, outcome) = Children.Ok); ASSERT(Children.Succeeded(outcome));
+    ASSERT(TCP.CloseListener(listener) = IO.Ok)
+  END
+RETURN 0 END main;
+END Main.

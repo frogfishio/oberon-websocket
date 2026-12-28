@@ -1,0 +1,94 @@
+MODULE Main;
+(* The library at both ends, in two processes. Texts of every length around the size of its blocks arrive as they were sent, with
+   characters of one to four bytes at every place, and NUL among them. Before that, the system itself is full once. *)
+IMPORT WebSocket, IO, Console := IO.Console, Files := IO.Files, Net.IP, Net.TCP, Process, Process.Children, Text, Time;
+
+CONST Block = 4096; Turns = 40;
+
+(* Another one for each number. *)
+PROCEDURE Sample(number: INTEGER): STRING;
+VAR unit, text: STRING; i, size: INTEGER;
+BEGIN
+  IF number MOD 5 = 0 THEN unit := "x" ELSIF number MOD 5 = 1 THEN unit := "\u{e9}" ELSIF number MOD 5 = 2 THEN unit := "\u{20ac}"
+  ELSIF number MOD 5 = 3 THEN unit := "\u{1f30a}" ELSE unit := "a\u{e9}\0\u{20ac}\u{1f30a}" END;
+  size := (Block * (1 + number DIV 5 MOD 2)) DIV Text.UTF8Length(unit) + 2; FOR i := 1 TO number DIV 10 DO text := text + "." END;
+  FOR i := 1 TO size DO text := text + unit END
+RETURN text
+END Sample;
+
+PROCEDURE Serve(VAR stream: TCP.Stream);
+VAR ws: WebSocket.Socket; got: WebSocket.Message; i: INTEGER;
+BEGIN
+  ASSERT(WebSocket.Accept(ws, stream, WebSocket.NoOrigin) = WebSocket.Ok);
+  FOR i := 0 TO Turns - 1 DO
+    ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok); ASSERT((got.kind = WebSocket.Text) & (got.text = Sample(i)));
+    ASSERT(WebSocket.SendBytes(ws, Text.Encode(got.text)) = WebSocket.Ok)
+  END;
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok); ASSERT((got.kind = WebSocket.Text) & (got.text = ""));
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed)
+END Serve;
+
+PROCEDURE Visit(port: STRING);
+VAR ws: WebSocket.Socket; got: WebSocket.Message; stream: TCP.Stream; server: IP.Endpoint; i: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, server)); i := TCP.Connect(stream, server);
+  ASSERT(WebSocket.Connect(ws, stream, "ws://localhost:" + port + "/") = WebSocket.Ok);
+  FOR i := 0 TO Turns - 1 DO
+    ASSERT(WebSocket.SendText(ws, Sample(i)) = WebSocket.Ok); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok);
+    ASSERT((got.kind = WebSocket.Binary) & (got.data = Text.Encode(Sample(i))))
+  END;
+  ASSERT(WebSocket.SendText(ws, "") = WebSocket.Ok); ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Ok)
+END Visit;
+
+PROCEDURE Millis(begun: Time.Instant): INTEGER;
+VAR clock: Time.Clock; span: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, begun, span))
+RETURN Time.InMilliseconds(span)
+END Millis;
+
+(* macOS is full after about 0.6 MB. Linux lets its buffers grow, by default up to some 4 MB on one side and 6 on the other. *)
+PROCEDURE Limit(): INTEGER;
+VAR file: Files.File; limit: INTEGER;
+BEGIN limit := 1048576; IF Files.OpenRead(file, "/proc/version") = IO.Ok THEN limit := 12582912; ASSERT(Files.Close(file) = IO.Ok) END
+RETURN limit
+END Limit;
+
+(* The system itself takes no more, and later has room again: one peer in this process who reads nothing at first. How much that is, the system
+   decides, so this stops at the first time that it is full. *)
+PROCEDURE Full(VAR listener: TCP.Listener; port: INTEGER);
+CONST Size = 60000;
+VAR ws: WebSocket.Socket; settings: WebSocket.Settings; peer, stream: TCP.Stream; there: IP.Endpoint; none: BYTES; data: ARRAY Size OF BYTE; block: ARRAY 65536 OF BYTE;
+    clock: Time.Clock; begun: Time.Instant; code, i, n, sent, got, limit: INTEGER; isFull: BOOLEAN;
+BEGIN
+  limit := Limit(); ASSERT(IP.ParseEndpoint("127.0.0.1:" + Text.FromInt(port), there)); code := TCP.Connect(peer, there); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock));
+  ASSERT(WebSocket.NextStream(listener, stream, 10000) = WebSocket.Ok); WHILE code = IO.WouldBlock DO code := TCP.Finish(peer) END;
+  FOR i := 0 TO Size - 1 DO data[i] := i * 7 MOD 251 END; ASSERT(WebSocket.AttachToLoop(ws, stream, none, settings) = WebSocket.Ok);
+  REPEAT
+    ASSERT(WebSocket.SendBytes(ws, BYTES(data)) = WebSocket.Ok); INC(sent, Size + 4);
+    Time.Now(clock, begun); REPEAT ASSERT(WebSocket.Advance(ws)); isFull := WebSocket.Wants(ws) # TCP.Readable UNTIL ~isFull OR (Millis(begun) >= 100)
+  UNTIL isFull OR (sent >= limit);
+  IF ~isFull THEN ASSERT(Console.PrintLine("the system took " + Text.FromInt(sent) + " bytes and is not full") = 0) END;
+  ASSERT(isFull);  (* the system is full *)
+  Time.Now(clock, begun);
+  REPEAT
+    code := TCP.ReadSome(peer, block, 0, LEN(block), n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock));
+    FOR i := 0 TO n - 1 DO IF got MOD (Size + 4) >= 4 THEN ASSERT(block[i] = (got MOD (Size + 4) - 4) * 7 MOD 251) END; INC(got) END;
+    ASSERT(WebSocket.Advance(ws))
+  UNTIL (got = sent) OR (Millis(begun) > 20000);
+  ASSERT(got = sent); ASSERT(WebSocket.Wants(ws) = TCP.Readable);  (* all of it *)
+  code := TCP.Close(peer); WHILE WebSocket.Advance(ws) & (Millis(begun) < 20000) DO IF WebSocket.IsOpen(ws) THEN code := WebSocket.Close(ws, WebSocket.Normal, "") END END
+END Full;
+
+PROCEDURE main(): INTEGER;
+VAR listener: TCP.Listener; stream: TCP.Stream; here: IP.Endpoint; port: INTEGER; child: Children.Child; outcome: Children.Outcome;
+    program: STRING; args: ARRAY 1 OF STRING;
+BEGIN
+  IF Process.Argument(0, args[0]) = Process.Ok THEN Visit(args[0])
+  ELSE
+    ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); ASSERT(TCP.Listen(listener, here, 8) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok); Full(listener, port);
+    args[0] := Text.FromInt(port); ASSERT(Process.ProgramName(program) = Process.Ok); ASSERT(Children.Start(child, program, args, 1) = Children.Ok);
+    ASSERT(WebSocket.NextStream(listener, stream, 10000) = WebSocket.Ok); Serve(stream);
+    ASSERT(Children.Wait(child, 10000, outcome) = Children.Ok); ASSERT(Children.Succeeded(outcome))
+  END
+RETURN 0 END main;
+END Main.

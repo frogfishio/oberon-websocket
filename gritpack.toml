@@ -1,0 +1,17 @@
+[package]
+name = "@oberon/websocket"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "WebSocket (RFC 6455) over a TCP stream: whole messages in one call, the handshake as text, and a heap-free frame core."
+keywords = ["oberon", "oberon-07z", "websocket", "rfc6455", "network", "client", "server"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/crypto" = "^1.0.0"
+"@oberon/encoding" = "^1.0.1"
+"@oberon/stdlib" = "^1.0.0"
+"@oberon/uri" = "^1.0.0"

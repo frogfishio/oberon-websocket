@@ -1,0 +1,58 @@
+MODULE Main;
+(* How long messages take between two processes on this computer. The program starts itself again as the client, which sends
+   each message and waits until it comes back. Build it with -O. *)
+IMPORT WebSocket, IO, IO.Console, Net.IP, Net.TCP, Process, Process.Children, Text, Time;
+
+VAR clock: Time.Clock;
+
+PROCEDURE Echo(VAR stream: TCP.Stream);
+VAR ws: WebSocket.Socket; message: WebSocket.Message; status: INTEGER;
+BEGIN
+  status := WebSocket.Accept(ws, stream, WebSocket.NoOrigin);
+  WHILE status = WebSocket.Ok DO
+    status := WebSocket.Receive(ws, message);
+    IF status = WebSocket.Ok THEN
+      IF message.kind = WebSocket.Text THEN status := WebSocket.SendText(ws, message.text) ELSE status := WebSocket.SendBytes(ws, message.data) END
+    END
+  END;
+  ASSERT(status = WebSocket.Closed)
+END Echo;
+
+PROCEDURE Measure(VAR ws: WebSocket.Socket; what, text: STRING; rounds: INTEGER; asText: BOOLEAN);
+VAR message: WebSocket.Message; data: BYTES; i, status: INTEGER; start, stop: Time.Instant; taken: Time.Duration;
+BEGIN
+  data := Text.Encode(text); Time.Now(clock, start);
+  FOR i := 1 TO rounds DO
+    IF asText THEN status := WebSocket.SendText(ws, text) ELSE status := WebSocket.SendBytes(ws, data) END;
+    ASSERT(status = WebSocket.Ok); ASSERT(WebSocket.Receive(ws, message) = WebSocket.Ok)
+  END;
+  Time.Now(clock, stop); ASSERT(Time.Elapsed(start, stop, taken));
+  ASSERT(Console.PrintLine(what + ": " + Text.FromInt(Time.InNanoseconds(taken) DIV (1000 * rounds)) + " microseconds there and back") = IO.Ok)
+END Measure;
+
+PROCEDURE Visit(port: STRING);
+VAR ws: WebSocket.Socket; stream: TCP.Stream; server: IP.Endpoint; status, i: INTEGER; long: STRING;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, server)); status := TCP.Connect(stream, server);
+  ASSERT(WebSocket.Connect(ws, stream, "ws://localhost:" + port + "/") = WebSocket.Ok);
+  long := "0123456789abcdef"; FOR i := 1 TO 16 DO long := long + long END;
+  Measure(ws, "a text of 5 bytes", "Hello", 5000, TRUE);
+  Measure(ws, "a text of 1 MiB", long, 20, TRUE);
+  Measure(ws, "1 MiB of bytes", long, 20, FALSE);
+  ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Ok)
+END Visit;
+
+PROCEDURE main(): INTEGER;
+VAR listener: TCP.Listener; stream: TCP.Stream; here: IP.Endpoint; port: INTEGER; child: Children.Child; outcome: Children.Outcome;
+    program: STRING; args: ARRAY 1 OF STRING;
+BEGIN
+  Time.System(clock);
+  IF Process.Argument(0, args[0]) = Process.Ok THEN Visit(args[0])
+  ELSE
+    ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); ASSERT(TCP.Listen(listener, here, 8) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok);
+    args[0] := Text.FromInt(port); ASSERT(Process.ProgramName(program) = Process.Ok); ASSERT(Children.Start(child, program, args, 1) = Children.Ok);
+    ASSERT(WebSocket.NextStream(listener, stream, 10000) = WebSocket.Ok); Echo(stream);
+    ASSERT(Children.Wait(child, 10000, outcome) = Children.Ok); ASSERT(Children.Succeeded(outcome))
+  END
+RETURN 0 END main;
+END Main.

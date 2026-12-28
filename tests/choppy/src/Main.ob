@@ -1,0 +1,76 @@
+MODULE Main;
+(* The library over a TCP module that blocks every other time and never moves more than three bytes.
+   One process plays both sides: the peer writes everything first and reads everything last. *)
+IMPORT E := Host.Events, IO, IP := Net.IP, N := Net.Status, TCP := Net.TCP, Text, WebSocket;
+
+CONST Needed = TCP.StandIn;   (* no StandIn? This test needs the module Net.TCP from tests/choppy/provider, see README, Running the tests *)
+      Size = 5000;
+
+VAR events: E.Handle; peer, stream: TCP.Stream; ws: WebSocket.Socket; got: WebSocket.Message;
+
+PROCEDURE Await(interest: INTEGER);
+VAR key, flags: INTEGER;
+BEGIN
+  ASSERT(TCP.Watch(events, peer, interest, 1) = IO.Ok);
+  ASSERT(N.FromHost(E.Wait(events, 5000, key, flags)) = IO.Ok); ASSERT(TCP.Unwatch(events, peer) = IO.Ok)
+END Await;
+
+PROCEDURE Write(data: BYTES);
+VAR one: ARRAY 1 OF BYTE; i, n, code: INTEGER;
+BEGIN
+  i := 0;
+  WHILE i < LEN(data) DO
+    one[0] := data[i]; code := TCP.WriteSome(peer, one, 0, 1, n);
+    IF code = IO.WouldBlock THEN Await(TCP.Writable) ELSE ASSERT(code = IO.Ok); INC(i) END
+  END
+END Write;
+
+PROCEDURE Read(): INTEGER;
+VAR one: ARRAY 1 OF BYTE; n, code: INTEGER;
+BEGIN
+  REPEAT
+    code := TCP.ReadSome(peer, one, 0, 1, n);
+    IF code = IO.WouldBlock THEN Await(TCP.Readable) END
+  UNTIL code # IO.WouldBlock;
+  ASSERT(code = IO.Ok)
+RETURN one[0]
+END Read;
+
+PROCEDURE Expect(text: STRING);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(text) - 1 DO ASSERT(Read() = ORD(text[i])) END
+END Expect;
+
+(* An unmasked or zero-masked frame head *)
+PROCEDURE Bytes4(a, b, c, d: INTEGER): BYTES;
+VAR four: ARRAY 4 OF BYTE;
+BEGIN four[0] := a; four[1] := b; four[2] := c; four[3] := d
+RETURN BYTES(four)
+END Bytes4;
+
+PROCEDURE main(): INTEGER;
+VAR listener: TCP.Listener; here: IP.Endpoint; port, code, i: INTEGER; content: ARRAY Size OF BYTE;
+BEGIN
+  ASSERT(N.FromHost(E.Create(events)) = IO.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:0", here));
+  ASSERT(TCP.Listen(listener, here, 1) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok);
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + Text.FromInt(port), here)); code := TCP.Connect(peer, here);
+  WHILE code = IO.WouldBlock DO Await(TCP.Writable); code := TCP.Finish(peer) END;
+  ASSERT(WebSocket.NextStream(listener, stream, 5000) = WebSocket.Ok);
+  FOR i := 0 TO Size - 1 DO content[i] := i * 7 MOD 256 END;
+  Write(Text.Encode("GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"));
+  Write(Bytes4(82H, 254, Size DIV 256, Size MOD 256)); Write(Bytes4(0, 0, 0, 0)); Write(BYTES(content));
+  Write(Bytes4(88H, 128, 0, 0)); Write(Text.Encode("\0\0")); ASSERT(TCP.ShutdownWrite(peer) = IO.Ok);
+
+  ASSERT(WebSocket.Accept(ws, stream, WebSocket.NoOrigin) = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok); ASSERT(got.data = BYTES(content));
+  ASSERT(WebSocket.SendBytes(ws, got.data) = WebSocket.Ok); ASSERT(WebSocket.SendText(ws, "end") = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed);
+
+  Expect("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+  ASSERT((Read() = 82H) & (Read() = 126) & (Read() = Size DIV 256) & (Read() = Size MOD 256));
+  FOR i := 0 TO Size - 1 DO ASSERT(Read() = content[i]) END;
+  ASSERT((Read() = 81H) & (Read() = 3)); Expect("end"); ASSERT((Read() = 88H) & (Read() = 0));
+  ASSERT(TCP.Close(peer) = IO.Ok); ASSERT(TCP.CloseListener(listener) = IO.Ok); ASSERT(E.Close(events) = 0)
+RETURN 0 END main;
+END Main.

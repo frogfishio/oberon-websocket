@@ -1,0 +1,244 @@
+MODULE Main;
+(* The opening handshake as text. *)
+IMPORT H := WebSocket.Handshake, WebSocket, Keys, Bytes, M := Bytes.Managed, Text;
+
+CONST Site = "http://example.com";
+      (* The example of RFC 6455, section 1.2 and 1.3. *)
+      Request = "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://example.com\r\nSec-WebSocket-Protocol: chat, superchat\r\nSec-WebSocket-Version: 13\r\n\r\n";
+      Response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n";
+
+VAR sample: H.Nonce;
+
+PROCEDURE Swap(text, old, new: STRING): STRING;
+VAR result: STRING;
+BEGIN ASSERT(Text.Contains(text, old)); ASSERT(Text.Replace(text, old, new, result))
+RETURN result
+END Swap;
+
+PROCEDURE Front(data: BYTES; count: INTEGER): BYTES;
+VAR block: ARRAY 1024 OF BYTE; part: Bytes.Range; result: BYTES;
+BEGIN
+  part.start := 0; part.count := count; ASSERT(M.CopyFrom(data, part, block, 0));
+  ASSERT(M.Freeze(block, count, result) = M.Ok)
+RETURN result
+END Front;
+
+(* The request with one text exchanged must give this status, and leave the result alone. *)
+PROCEDURE Asked(old, new: STRING; want: INTEGER);
+VAR agreed: H.Agreement; status: INTEGER;
+BEGIN
+  agreed.target := "kept"; status := H.Answer(Text.Encode(Swap(Request, old, new)), Site, "chat", agreed);
+  ASSERT(status = want); ASSERT((agreed.target = "kept") = (want # H.Ok))
+END Asked;
+
+PROCEDURE Server;
+VAR agreed: H.Agreement; head: BYTES; i: INTEGER; key, accept, long: STRING;
+BEGIN
+  head := Text.Encode(Request);
+  ASSERT(H.Answer(head, Site, "chat", agreed) = H.Ok); ASSERT(agreed.response = Response);
+  ASSERT((agreed.target = "/chat") & (agreed.origin = Site) & (agreed.protocol = "chat") & (agreed.used = LEN(head)));
+  (* What follows the head belongs to the first frame. *)
+  ASSERT((H.Answer(head + Text.Encode("\r\n\r\nxyz"), Site, "", agreed) = H.Ok) & (agreed.used = LEN(head)));
+  ASSERT(agreed.protocol = ""); ASSERT(~Text.Contains(agreed.response, "Protocol:"));
+  FOR i := 0 TO LEN(head) - 1 DO ASSERT(H.Answer(Front(head, i), Site, "", agreed) = H.Truncated) END;
+  FOR i := 0 TO Keys.Count - 1 DO
+    Keys.Pair(i, key, accept);
+    ASSERT(H.Answer(Text.Encode(Swap(Request, "dGhlIHNhbXBsZSBub25jZQ==", key)), Site, "", agreed) = H.Ok);
+    ASSERT(Text.Contains(agreed.response, "Accept: " + accept + "\r\n"))
+  END;
+
+  (* Different, and still right *)
+  Asked("Upgrade: websocket", "UPGRADE:h2c ,\tWebSocket\t", H.Ok);
+  Asked("Connection: Upgrade", "Connection: keep-alive\r\nConnection: x, upgrade", H.Ok);
+  Asked("/chat", "http://server.example.com/chat?a=b", H.Ok);
+  Asked("Sec-WebSocket-Version: 13", "sec-websocket-version:13\r\nContent-Length: 0\r\nX: \u{e9}", H.Ok);
+  Asked("Host:", "Sec-WebSocket-Extensions: permessage-deflate\r\nHost:", H.Ok);
+
+  (* Each requirement of section 4.2.1, broken once *)
+  Asked("GET", "POST", H.NotUpgrade); Asked("GET", "get", H.NotUpgrade);
+  Asked("HTTP/1.1", "HTTP/1.0", H.NotUpgrade); Asked("HTTP/1.1", "HTTP/2.0", H.NotUpgrade);
+  Asked("Upgrade: websocket", "Upgrade: h2c", H.NotUpgrade);
+  Asked("Upgrade: websocket\r\n", "", H.NotUpgrade);
+  Asked("Upgrade: websocket", "Upgrade: websockets", H.NotUpgrade);
+  Asked("Connection: Upgrade", "Connection: close", H.NotUpgrade);
+  Asked("Connection: Upgrade\r\n", "", H.NotUpgrade);
+  Asked("Version: 13", "Version: 8", H.WrongVersion);
+  Asked("Sec-WebSocket-Version: 13\r\n", "", H.WrongVersion);
+  Asked("Version: 13", "Version: 13\r\nSec-WebSocket-Version: 13", H.WrongVersion);
+  Asked("Host: server.example.com\r\n", "", H.Syntax);
+  Asked("Host: server.example.com", "Host: a\r\nHost: a", H.Syntax);
+  Asked("Host: server.example.com", "Host:", H.Syntax);
+  Asked("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "", H.Syntax);
+  Asked("dGhlIHNhbXBsZSBub25jZQ==", "dGhlIHNhbXBsZSBub25j", H.Syntax);          (* 15 bytes *)
+  Asked("dGhlIHNhbXBsZSBub25jZQ==", "dGhlIHNhbXBsZSBub25jZWU=", H.Syntax);      (* 17 bytes *)
+  Asked("dGhlIHNhbXBsZSBub25jZQ==", "dGhlIHNhbXBsZSBub25j!Q==", H.Syntax);
+  Asked("Origin:", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin:", H.Syntax);
+  Asked("Origin:", "Origin: http://other.example\r\nOrigin:", H.Syntax);
+  Asked("chat, superchat", "chat, super chat", H.Syntax);
+  Asked("Host:", "Content-Length: 5\r\nHost:", H.Syntax);
+  Asked("Host:", "Transfer-Encoding: chunked\r\nHost:", H.Syntax);
+
+  (* Malformed heads *)
+  Asked("GET /chat", "GET  /chat", H.Syntax); Asked("GET /chat", "GET chat", H.Syntax);
+  Asked("GET /chat", "GET /ch#at", H.Syntax); Asked("GET /chat", "GET /ch\u{e9}t", H.Syntax);
+  Asked("GET /chat HTTP/1.1", "GET /chat", H.Syntax); Asked("GET /chat HTTP/1.1", "", H.Syntax);
+  Asked("Host:", "Host :", H.Syntax); Asked("Host:", ": x\r\nHost:", H.Syntax);
+  Asked("Host:", "Junk\r\nHost:", H.Syntax); Asked("Host:", " folded: x\r\nHost:", H.Syntax);
+  Asked("Host:", "A: b\nBC: d\r\nHost:", H.Syntax); Asked("Host:", "A: b\rBC: d\r\nHost:", H.Syntax);
+  Asked("Host:", "A: \0\r\nHost:", H.Syntax);
+
+  (* The size of the head *)
+  ASSERT(Text.Repeat("x", H.MaxHead - LEN(head) - 5, long));
+  Asked("Host:", "A: " + long + "\r\nHost:", H.Ok);
+  Asked("Host:", "A: " + long + "x\r\nHost:", H.TooLarge);
+  ASSERT(Text.Repeat("x", 100000, long)); ASSERT(H.Answer(Text.Encode(long), Site, "", agreed) = H.TooLarge)
+END Server;
+
+(* Who may connect *)
+PROCEDURE Origins;
+VAR agreed: H.Agreement;
+
+  PROCEDURE Policy(origins, line: STRING; want: INTEGER);
+  BEGIN
+    ASSERT(H.Answer(Text.Encode(Swap(Request, "Origin: http://example.com\r\n", line)), origins, "", agreed) = want)
+  END Policy;
+
+BEGIN
+  Policy(Site, "Origin: http://example.com\r\n", H.Ok);
+  Policy("https://a.example  HTTP://Example.COM ", "Origin: http://example.com\r\n", H.Ok);
+  Policy(Site, "Origin: https://example.com\r\n", H.Forbidden);
+  Policy(Site, "Origin: http://example.com.evil.example\r\n", H.Forbidden);
+  Policy(Site, "Origin: http://example.co\r\n", H.Forbidden);
+  Policy(Site, "Origin: http://example.com:81\r\n", H.Forbidden);
+  Policy(Site, "Origin: null\r\n", H.Forbidden);
+  Policy(Site, "Origin: none\r\n", H.Forbidden);
+  Policy(Site, "Origin:\r\n", H.Forbidden);
+  Policy(Site, "", H.Forbidden);
+  Policy(H.NoOrigin, "", H.Ok);
+  Policy(H.NoOrigin, "Origin: none\r\n", H.Forbidden);
+  Policy(H.NoOrigin, "Origin: http://example.com\r\n", H.Forbidden);
+  Policy(H.AnyOrigin, "", H.Ok); Policy(H.AnyOrigin, "Origin: null\r\n", H.Ok);
+  (* Lists that could never work are refused, whatever the request. *)
+  Policy("", "", H.InvalidRange); Policy(" ", "", H.InvalidRange);
+  Policy("example.com", "", H.InvalidRange); Policy("https://example.com/", "", H.InvalidRange);
+  Policy("https://*.example.com", "", H.InvalidRange); Policy("http://a,http://b", "", H.InvalidRange);
+  Policy("https://a.example:443", "", H.InvalidRange); Policy("http://a.example:80", "", H.InvalidRange);
+  Policy("https://", "", H.InvalidRange); Policy("null", "", H.InvalidRange); Policy("//a.example", "", H.InvalidRange); Policy("https:a.example", "", H.InvalidRange); Policy("https://u@a.example", "", H.InvalidRange);
+  Policy("https://a.example:", "", H.InvalidRange); Policy("https://a.example:0443", "", H.InvalidRange); Policy("https://a.example:0", "", H.InvalidRange); Policy("https://a.example:65536", "", H.InvalidRange); Policy("https://a.example?", "", H.InvalidRange); Policy("https://a.example#", "", H.InvalidRange); Policy("https://%61.example", "", H.InvalidRange); Policy("https://caf\u{E9}.example", "", H.InvalidRange);
+  Policy("https://10.0.0.1.", "", H.InvalidRange); Policy("https://2130706433", "", H.InvalidRange); Policy("https://127.1", "", H.InvalidRange); Policy("https://a.0x7F", "", H.InvalidRange); Policy("https://192.0.2.300", "", H.InvalidRange); Policy("http://127.0.0.1:8080", "Origin: http://127.0.0.1:8080\r\n", H.Ok); Policy("https://a.example.", "Origin: https://a.example.\r\n", H.Ok);
+  Policy("http://[0:0::1]", "", H.InvalidRange); Policy("https://[::0001]:8080", "", H.InvalidRange); Policy("https://[2001:db8:0:0:0:0:0:1]", "", H.InvalidRange); Policy("https://[::ffff:127.0.0.1]", "", H.InvalidRange); Policy("https://[::ffff:7f00:01]", "", H.InvalidRange); Policy("https://[0::ffff:7f00:1]", "", H.InvalidRange); Policy("https://[::1:127.0.0.1]", "", H.InvalidRange);  (* other forms of an address *)
+  Policy("https://[::]", "Origin: https://[::]\r\n", H.Ok); Policy("https://[2001:DB8::1:0:0:1]", "Origin: https://[2001:db8::1:0:0:1]\r\n", H.Ok); Policy("https://[2001:db8:0:1:1:1:1:1]", "Origin: https://[2001:db8:0:1:1:1:1:1]\r\n", H.Ok); Policy("https://[::ffff:7f00:1]", "Origin: https://[::ffff:7f00:1]\r\n", H.Ok);
+  Policy("http://example.com https://a.example:80 http://[::1]:8080 app://id", "Origin: http://example.com\r\n", H.Ok); Policy("app://id", "Origin: app://id\r\n", H.Ok); Policy("app://id:65535", "Origin: app://id:65535\r\n", H.Ok);
+  ASSERT(H.Answer(Text.Encode(Request), Site, "a,b", agreed) = H.InvalidRange);
+  ASSERT(H.Answer(Text.Encode(Request), Site, "a b a", agreed) = H.InvalidRange);
+  (* The server's order decides, and names are compared exactly. *)
+  ASSERT((H.Answer(Text.Encode(Request), Site, "x superchat chat", agreed) = H.Ok) & (agreed.protocol = "superchat"));
+  ASSERT((H.Answer(Text.Encode(Request), Site, "Chat hat", agreed) = H.Ok) & (agreed.protocol = ""))
+END Origins;
+
+PROCEDURE Refusals;
+VAR text: STRING;
+
+  PROCEDURE Code(status, code: INTEGER);
+  BEGIN
+    text := H.Refusal(status); ASSERT(H.StatusCode(Text.Encode(text)) = code);
+    ASSERT(Text.EndsWith(text, "\r\n\r\n") & Text.Contains(text, "close\r\n"))
+  END Code;
+
+BEGIN
+  Code(H.Syntax, 400); Code(H.Truncated, 400); Code(H.Forbidden, 403); Code(H.TooLarge, 431);
+  Code(H.NotUpgrade, 426); ASSERT(Text.Contains(text, "\r\nUpgrade: websocket\r\n"));
+  Code(H.WrongVersion, 426); ASSERT(Text.Contains(text, "\r\nSec-WebSocket-Version: 13\r\n"))
+END Refusals;
+
+PROCEDURE Client;
+VAR request, value: STRING; agreed: H.Agreement;
+
+  PROCEDURE URL(url, target, host: STRING);
+  BEGIN
+    ASSERT(H.Ask(url, "", "", sample, request) = H.Ok);
+    ASSERT(Text.StartsWith(request, "GET " + target + " HTTP/1.1\r\nHost: " + host + "\r\n"));
+    ASSERT(H.Answer(Text.Encode(request), H.NoOrigin, "", agreed) = H.Ok); ASSERT(agreed.target = target)
+  END URL;
+
+  PROCEDURE Bad(url, protocols, headers: STRING);
+  BEGIN
+    request := "kept"; ASSERT(H.Ask(url, protocols, headers, sample, request) = H.InvalidRange);
+    ASSERT(request = "kept")
+  END Bad;
+
+  PROCEDURE Told(old, new: STRING; want: INTEGER);
+  VAR result: H.Agreement;
+  BEGIN
+    result.protocol := "kept";
+    ASSERT(H.Check(Text.Encode(Swap(Response, old, new)), sample, "superchat chat", result) = want);
+    ASSERT((result.protocol = "kept") = (want # H.Ok))
+  END Told;
+
+BEGIN
+  ASSERT(H.Ask("ws://server.example.com/chat", "chat superchat", "Origin: http://example.com\nX: y", sample, request) = H.Ok);
+  ASSERT(request = "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\nOrigin: http://example.com\r\nX: y\r\n\r\n");
+  ASSERT((H.Answer(Text.Encode(request), Site, "chat", agreed) = H.Ok) & (agreed.response = Response));
+  ASSERT(H.Check(Text.Encode(Response + "rest"), sample, "chat", agreed) = H.Ok);
+  ASSERT((agreed.protocol = "chat") & (agreed.used = LEN(Response)));
+  URL("ws://a", "/", "a"); URL("WSS://a:8443", "/", "a:8443"); URL("ws://a?b=c", "/?b=c", "a");
+  URL("ws://[::1]:80/x/y?z", "/x/y?z", "[::1]"); URL("ws://a:", "/", "a"); URL("wss://a:443", "/", "a"); URL("wss://a:80", "/", "a:80"); URL("ws://a:443", "/", "a:443"); URL("ws://a:0080", "/", "a"); URL("ws://a?", "/?", "a");
+  Bad("http://a/", "", ""); Bad("ws:/a", "", ""); Bad("ws://", "", ""); Bad("ws:///x", "", "");
+  Bad("ws://a:0", "", ""); Bad("ws://a:65536", "", ""); Bad("ws://a:x", "", "");
+  Bad("ws://u@a/", "", ""); Bad("ws://a/#f", "", ""); Bad("ws://a/b c", "", ""); Bad("ws://a/\r\nX: y", "", "");
+  Bad("ws://[::1/", "", ""); Bad("ws://[]/", "", ""); Bad("ws://[::1]x/", "", "");
+  Bad("ws://%61/", "", ""); Bad("ws://[a]/", "", ""); Bad("ws://a/%4", "", ""); Bad("ws://a/[", "", ""); Bad("ws://@a/", "", ""); Bad("ws://a#", "", ""); Bad("//a/", "", ""); Bad("ws://a\\b/", "", "");
+  Bad("ws://a", "a,b", ""); Bad("ws://a", "b b", "");
+  Bad("ws://a", "", "no colon"); Bad("ws://a", "", "A : b"); Bad("ws://a", "", "Host: b");
+  Bad("ws://a", "", "A: b\r\rC: d"); Bad("ws://a", "", "sec-websocket-Key: x"); Bad("ws://a", "", "A: b\n\nC: d");
+  ASSERT(Text.Repeat("x", H.MaxHead, value)); ASSERT(H.Ask("ws://a/" + value, "", "", sample, request) = H.TooLarge);
+
+  Told("Upgrade: websocket", "upgrade: WebSocket", H.Ok);
+  Told("Sec-WebSocket-Protocol: chat", "sec-websocket-protocol: superchat ", H.Ok);
+  Told("101 Switching Protocols", "404 Not Found", H.Refused); Told("101 Switching Protocols", "200", H.Refused);
+  Told("HTTP/1.1 101", "HTTP/1.1 1O1", H.Syntax); Told("HTTP/1.1", "HTTP/1.0", H.Syntax);
+  Told("s3pP", "S3pP", H.BadReply); Told("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", "", H.BadReply);
+  Told("Upgrade: websocket\r\n", "", H.BadReply); Told("Connection: Upgrade\r\n", "", H.BadReply);
+  Told("Protocol: chat", "Protocol: other", H.BadReply); Told("Protocol: chat", "Protocol: chat, superchat", H.BadReply);
+  Told("Upgrade: websocket", "Upgrade: websocket\r\nSec-WebSocket-Extensions: permessage-deflate", H.BadReply);
+  ASSERT(H.Check(Text.Encode(Response), sample, "", agreed) = H.BadReply);
+  ASSERT(H.Check(Text.Encode("HTTP/1.1 101 x\r\n"), sample, "", agreed) = H.Truncated);
+
+  ASSERT(H.Header(Text.Encode(Request), "HOST", value) & (value = "server.example.com"));
+  ASSERT(H.Header(Text.Encode("GET / HTTP/1.1\r\nA:  1\t\r\na: 2\r\n\r\n"), "a", value) & (value = "1, 2"));
+  ASSERT(~H.Header(Text.Encode(Request), "Cookie", value) & (value = "1, 2"));
+  ASSERT(~H.Header(Text.Encode("GET"), "a", value)); ASSERT(H.StatusCode(Text.Encode(Request)) = -1)
+END Client;
+
+(* Damage one or two bytes anywhere. Whatever comes out must be a status, never a trap. *)
+PROCEDURE Damage;
+VAR block: ARRAY 256 OF BYTE; head, piece: BYTES; agreed: H.Agreement; seed, turn, i, status, good, count: INTEGER;
+    part: Bytes.Range;
+
+  PROCEDURE Draw(below: INTEGER): INTEGER;
+  BEGIN seed := (seed * 1103515245 + 12345) MOD 80000000H
+  RETURN seed DIV 256 MOD below
+  END Draw;
+
+BEGIN
+  seed := 1; good := 0; head := Text.Encode(Request); part.start := 0; part.count := LEN(head);
+  FOR turn := 1 TO 3000 DO
+    ASSERT(M.CopyFrom(head, part, block, 0));
+    count := Draw(2); FOR i := 0 TO count DO block[Draw(LEN(head))] := Draw(256) END;
+    ASSERT(M.Freeze(block, LEN(head), piece) = M.Ok); status := H.Answer(piece, Site, "chat", agreed);
+    IF status = H.Ok THEN INC(good) END;
+    ASSERT(WebSocket.Describe(status) # WebSocket.Describe(-1));
+    status := H.Check(piece, sample, "chat", agreed); ASSERT(status # H.Ok)
+  END;
+  ASSERT((good > 100) & (good < 1500))
+END Damage;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER; name: STRING;
+BEGIN
+  name := "the sample nonce";
+  FOR i := 0 TO 15 DO sample[i] := ORD(name[i]) END;
+  Server; Origins; Refusals; Client; Damage;
+  FOR i := 0 TO 25 DO ASSERT(WebSocket.Describe(i) # WebSocket.Describe(-1)) END
+RETURN 0 END main;
+END Main.

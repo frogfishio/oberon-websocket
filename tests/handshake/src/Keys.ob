@@ -1,0 +1,23 @@
+MODULE Keys;
+(* Made by tests/oracle. Do not edit. *)
+
+CONST Count* = 12;
+
+PROCEDURE Pair*(i: INTEGER; VAR key, accept: STRING);
+BEGIN
+  CASE i OF
+    0: key := "c6m+9Jm79Nx70qTyyK9b2Q=="; accept := "kMxN90eGuodPdkoRsJGWYNp1wJc="
+  | 1: key := "nyZ6DtMZchfdK7oVN0NuXA=="; accept := "vRoZMF6is1qDP7YtS67btZEHKT8="
+  | 2: key := "JEHj1UQQSSt4h2i8/yIYzw=="; accept := "Kixrocg0KQZAO7qo0ls5XuQg1z0="
+  | 3: key := "j3Nzq+jjlNr4B+JOWMNnQA=="; accept := "Jx0RwdmVi4tEZ4tXT1RkO2iiYy0="
+  | 4: key := "Ligfm934UzbRW1ebdOQlCQ=="; accept := "b6NpamRNecuIKkw2QV2Z8uQSO3w="
+  | 5: key := "UMnJlHUmZq6Bx4soNZLt/w=="; accept := "76TIyfOxtNrtXHDMiAQfpuAh/fM="
+  | 6: key := "k11Abo/bcqNJgL5k00e9zQ=="; accept := "TgcSki66nlN9U9TORB0pWuXlc1M="
+  | 7: key := "2lEXuRn1ONy3fqz+hj5Sgg=="; accept := "f8OyZiwA5DfUN1ijUfd4prjJLg0="
+  | 8: key := "+pQL8+tXP1/BL0+LEs2K7w=="; accept := "x+3uVo2l+NkNFRV9tiImTo/WXAk="
+  | 9: key := "0vbhcW97h4DObKtE54215g=="; accept := "XihzHJKEs4LiuWYz3i+S+OTdXas="
+  | 10: key := "JlYyCUoE/N5FoAYHuQwwXQ=="; accept := "nyD7L0uwS4HoyS7mqt/pJjfRmCU="
+  | 11: key := "oEgDd+l+je4y7oZRq09i6A=="; accept := "hKBDFlg+oT47B1kx7EE+Ts4zhfQ="
+  END
+END Pair;
+END Keys.

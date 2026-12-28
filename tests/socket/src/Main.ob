@@ -1,0 +1,261 @@
+MODULE Main;
+(* The library against a scripted peer in a second process, over loopback. *)
+IMPORT Entropy := Crypto.Internal.Entropy, IO, IP := Net.IP, Process, Children := Process.Children, R := Raw,
+       S := Script, TCP := Net.TCP, Text, Time, WebSocket;
+
+CONST Needed = TCP.StandIn;   (* no StandIn? This test needs the module Net.TCP from tests/socket/stdlib, see README, Running the tests *)
+      Site = "http://example.com"; LargeSize = 3000000;
+
+VAR listener: TCP.Listener; stream: TCP.Stream; ws: WebSocket.Socket; got: WebSocket.Message;
+    port, program: STRING; child: Children.Child; begun: Time.Instant;
+
+PROCEDURE Start;
+VAR clock: Time.Clock;
+BEGIN Time.Now(clock, begun)
+END Start;
+
+PROCEDURE Millis(): INTEGER;
+VAR clock: Time.Clock; d: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, begun, d))
+RETURN Time.InMilliseconds(d)
+END Millis;
+
+PROCEDURE Launch(scene: INTEGER);
+VAR args: ARRAY 2 OF STRING;
+BEGIN
+  args[0] := Text.FromInt(scene); args[1] := port;
+  Entropy.Restart; ASSERT(Children.Start(child, program, args, 2) = Children.Ok);
+  ASSERT(WebSocket.NextStream(listener, stream, 10000) = WebSocket.Ok); Start
+END Launch;
+
+(* The peer saw what it expected, and the socket is closed for good. *)
+PROCEDURE Over;
+VAR outcome: Children.Outcome; before: WebSocket.Message;
+BEGIN
+  ASSERT(Children.Wait(child, 15000, outcome) = Children.Ok); ASSERT(Children.Succeeded(outcome));
+  before := got;
+  ASSERT(~WebSocket.IsOpen(ws) & (WebSocket.SendText(ws, "late") = WebSocket.Closed));
+  ASSERT((WebSocket.SendBytes(ws, got.data) = WebSocket.Closed) & (WebSocket.Ping(ws) = WebSocket.Closed));
+  ASSERT((WebSocket.Receive(ws, got) = WebSocket.Closed) & (got.text = before.text));
+  ASSERT(WebSocket.Close(ws, WebSocket.Normal, "") = WebSocket.Ok);
+  ASSERT(TCP.Close(stream) = IO.Closed)     (* the stream had moved into the socket *)
+END Over;
+
+PROCEDURE Quick(VAR settings: WebSocket.Settings);
+BEGIN
+  settings.receiveMillis := 200; settings.timeoutMillis := 300;
+  settings.closeMillis := 300; settings.maxMessage := 1000
+END Quick;
+
+(* A message that takes many turns to send. *)
+PROCEDURE Pattern(): BYTES;
+VAR block: ARRAY 1000 OF BYTE; result: BYTES; i, j: INTEGER;
+BEGIN
+  FOR i := 0 TO LargeSize DIV 1000 - 1 DO
+    FOR j := 0 TO 999 DO block[j] := (i * 31 + j) MOD 251 END;
+    result := result + BYTES(block)
+  END
+RETURN result
+END Pattern;
+
+PROCEDURE AsServer;
+VAR settings: WebSocket.Settings; value, long: STRING; status, i, code: INTEGER; wire: STRING; heavy: BYTES;
+BEGIN
+  Launch(S.Cut); ASSERT(WebSocket.Accept(ws, stream, Site) = WebSocket.Ok);
+  ASSERT(WebSocket.IsOpen(ws) & (WebSocket.Target(ws) = "/chat?room=1") & (WebSocket.Protocol(ws) = ""));
+  ASSERT(WebSocket.Header(ws, "cookie", value) & (value = "id=7")); ASSERT(WebSocket.CloseCode(ws) = 1006);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok);
+  ASSERT((got.kind = WebSocket.Text) & (got.text = "Hello") & (LEN(got.data) = 0));
+  ASSERT(WebSocket.SendText(ws, got.text) = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok);
+  ASSERT((got.kind = WebSocket.Binary) & (got.data = R.Hex("00ff80")) & (got.text = ""));
+  ASSERT(WebSocket.SendBytes(ws, got.data) = WebSocket.Ok);
+  ASSERT(WebSocket.Accept(ws, stream, Site) = WebSocket.Busy);
+  ASSERT((WebSocket.Close(ws, 1005, "") = WebSocket.InvalidRange) & (WebSocket.Close(ws, 999, "") = WebSocket.InvalidRange));
+  ASSERT(Text.Repeat("x", 124, long)); ASSERT(WebSocket.Close(ws, 1000, long) = WebSocket.TooLarge);
+  ASSERT(WebSocket.IsOpen(ws)); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed);
+  ASSERT((WebSocket.CloseCode(ws) = 1000) & (WebSocket.CloseReason(ws) = "bye")); Over;
+
+  Quick(settings);
+  settings.timeoutMillis := 20000; Launch(S.Slow); ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.Ok); i := 0; got.text := "kept";
+  REPEAT
+    Start; status := WebSocket.Receive(ws, got);
+    IF status = WebSocket.TimedOut THEN
+      INC(i); ASSERT((Millis() >= 199) & (Millis() < 2000)); ASSERT(WebSocket.IsOpen(ws) & (got.text = "kept"))
+    END
+  UNTIL status # WebSocket.TimedOut;
+  ASSERT((i >= 1) & (status = WebSocket.Ok) & (got.text = "a\u{20ac}"));
+  ASSERT(WebSocket.Close(ws, 1000, "") = WebSocket.Ok); Over; settings.timeoutMillis := 300;
+
+  Launch(S.HalfFrame); ASSERT(WebSocket.Accept(ws, stream, Site) = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost); ASSERT(WebSocket.CloseCode(ws) = 1006); Over;
+
+  Launch(S.Vanish); ASSERT(WebSocket.Accept(ws, stream, Site) = WebSocket.Ok);
+  ASSERT(WebSocket.Close(ws, 1000, "") = WebSocket.Lost); Over;
+
+  Launch(S.NoAnswer); ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.Ok); Start;
+  ASSERT(WebSocket.Close(ws, WebSocket.GoingAway, "bye!") = WebSocket.TimedOut);
+  ASSERT((Millis() >= 299) & (Millis() < 2000)); Over;   (* It does not wait longer for the answer. *)
+
+  Launch(S.LateAnswer); ASSERT(WebSocket.Accept(ws, stream, Site) = WebSocket.Ok);
+  ASSERT(WebSocket.Close(ws, 3000, "") = WebSocket.Ok); ASSERT(WebSocket.CloseCode(ws) = 3000); Over;
+
+  settings.handshakeMillis := 300;
+  Launch(S.NoRequest); ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.TimedOut);
+  ASSERT((Millis() >= 299) & (Millis() < 2000)); Over;
+  Launch(S.Drip); ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.TimedOut);
+  ASSERT((Millis() >= 299) & (Millis() < 2000)); Over;
+  settings.handshakeMillis := 0;
+  Launch(S.Evil); ASSERT(WebSocket.Accept(ws, stream, Site) = WebSocket.Forbidden); Over;
+  Launch(S.Plain); ASSERT(WebSocket.Accept(ws, stream, WebSocket.AnyOrigin) = WebSocket.NotUpgrade); Over;
+  Launch(S.HugeHead); ASSERT(WebSocket.Accept(ws, stream, Site) = WebSocket.TooLarge); Over;
+
+  (* Arguments that cannot work leave the stream alone. *)
+  Launch(S.Deaf);
+  ASSERT(WebSocket.Accept(ws, stream, "") = WebSocket.InvalidRange); settings.maxMessage := -1;
+  ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.InvalidRange); settings.maxMessage := 0;
+  settings.protocols := "a a"; ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.InvalidRange);
+  settings.protocols := ""; ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.Ok);
+  (* A peer that never reads: the message ends half sent, and nothing may follow it. *)
+  heavy := Pattern(); TCP.Narrow(65536, 0); Start;
+  ASSERT(WebSocket.SendBytes(ws, heavy) = WebSocket.Lost); TCP.Widen; ASSERT((Millis() >= 299) & (Millis() < 5900)); Over;
+
+  Launch(S.Early); ASSERT(WebSocket.Attach(ws, stream, R.Hex("8183 00000000 616263"), settings) = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok); ASSERT(WebSocket.SendText(ws, got.text) = WebSocket.Ok);
+  settings.receiveMillis := 5000;
+  status := WebSocket.Receive(ws, got);
+  IF status = WebSocket.TimedOut THEN status := WebSocket.Receive(ws, got) END;
+  ASSERT(status = WebSocket.Closed); ASSERT(WebSocket.CloseCode(ws) = WebSocket.NoCode); Over;
+
+  settings.receiveMillis := 200;
+  Launch(S.PingFlood); ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.Ok); Start;
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.TimedOut); ASSERT((Millis() >= 199) & (Millis() < 2000));
+  REPEAT status := WebSocket.Receive(ws, got) UNTIL status # WebSocket.TimedOut;
+  ASSERT(status = WebSocket.Closed); Over;
+
+  settings.maxMessage := 1000; settings.receiveMillis := 5000; settings.timeoutMillis := 5000; settings.closeMillis := 5000;
+  FOR i := 0 TO S.RuleCount - 1 DO
+    S.Rule(i, wire, code); Launch(S.Rules + i);
+    ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.Ok); got.text := "kept";
+    status := WebSocket.Receive(ws, got); ASSERT(got.text = "kept");
+    ASSERT((code = 1002) & (status = WebSocket.ProtocolError) OR (code = 1007) & (status = WebSocket.InvalidText)
+           OR (code = 1009) & (status = WebSocket.TooLarge)); Over
+  END
+END AsServer;
+
+(* A message has its time from its first byte on, and goes on as long as enough moves. *)
+PROCEDURE Paces;
+VAR settings: WebSocket.Settings; status, tries: INTEGER; heavy: BYTES; i: INTEGER;
+
+  PROCEDURE Refuses(settings: WebSocket.Settings): BOOLEAN;
+  RETURN (WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.InvalidRange) & ~WebSocket.IsOpen(ws)
+  END Refuses;
+
+  PROCEDURE Open(scene: INTEGER);
+  BEGIN Launch(scene); ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.Ok); Start
+  END Open;
+
+  (* A busy computer may stand still for a second. So up to five attempts: a socket that gives up too early does it each time. *)
+  PROCEDURE Again(): BOOLEAN;
+  VAR again: BOOLEAN;
+  BEGIN INC(tries); again := (status # WebSocket.Ok) & (tries < 5); IF again THEN Over END
+  RETURN again
+  END Again;
+
+BEGIN
+  settings.closeMillis := 200; Launch(S.Stalls); settings.leastRate := -1; ASSERT(Refuses(settings)); settings.leastRate := 1000000001; ASSERT(Refuses(settings)); settings.leastRate := 0;
+  settings.timeoutMillis := -1; ASSERT(Refuses(settings)); settings.timeoutMillis := WebSocket.Unlimited; ASSERT(Refuses(settings)); settings.longestMillis := -1; settings.timeoutMillis := 300; ASSERT(Refuses(settings)); settings.longestMillis := 0;
+  settings.receiveMillis := WebSocket.Unlimited - 1; ASSERT(Refuses(settings)); settings.receiveMillis := WebSocket.Unlimited;
+  ASSERT(WebSocket.AcceptWith(ws, stream, Site, settings) = WebSocket.Ok); Start; ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost); ASSERT((Millis() >= 299) & (Millis() < 5000)); Over;
+  (* The wait for the next message is no transfer. *)
+  Open(S.Idles); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok);  (* idle *)
+  ASSERT((got.text = "a") & (Millis() >= 999)); ASSERT(WebSocket.Close(ws, 1000, "") = WebSocket.TimedOut); Over;
+  settings.timeoutMillis := 1000; tries := 0; REPEAT Open(S.Steady); status := WebSocket.Receive(ws, got) UNTIL ~Again();
+  ASSERT(status = WebSocket.Ok);  (* steady *)
+  ASSERT((LEN(got.data) = 30000) & (Millis() >= 2800)); ASSERT(WebSocket.Close(ws, 1000, "") = WebSocket.TimedOut); Over;
+  settings.longestMillis := 1500; Open(S.Steady); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost); ASSERT((Millis() >= 999) & (Millis() < 2800)); Over; settings.longestMillis := 0;  (* longest *)
+  Open(S.Empty); ASSERT(WebSocket.Receive(ws, got) = WebSocket.Lost);  (* empty *)
+  ASSERT((Millis() >= 999) & (Millis() < 4000)); Over;
+  (* 3 MB, of which the peer takes 120,000 bytes each 100 ms. *)
+  heavy := Pattern(); tries := 0; REPEAT Open(S.Sips); TCP.Narrow(120000, 100); status := WebSocket.SendBytes(ws, heavy); TCP.Widen UNTIL ~Again();
+  ASSERT(status = WebSocket.Ok);  (* sips *)
+  ASSERT(Millis() >= 2000); ASSERT(WebSocket.Close(ws, 1000, "") = WebSocket.TimedOut); Over;
+  (* The program looks for a moment, does something else for longer than a message may take, and comes back. *)
+  settings.timeoutMillis := 2000; settings.receiveMillis := 100; Open(S.Returns);
+  REPEAT status := WebSocket.Receive(ws, got) UNTIL (status # WebSocket.TimedOut) OR (Millis() > 200); ASSERT(status = WebSocket.TimedOut); R.Pause(2500);
+  REPEAT status := WebSocket.Receive(ws, got) UNTIL status # WebSocket.TimedOut;
+  ASSERT((status = WebSocket.Ok) & (got.text = "ab")); ASSERT(WebSocket.Close(ws, 1000, "") = WebSocket.TimedOut); Over
+END Paces;
+
+PROCEDURE AsClient;
+CONST URL = "ws://localhost/x";
+VAR settings: WebSocket.Settings;
+BEGIN
+  Launch(S.Greets);
+  ASSERT(WebSocket.Connect(ws, stream, "http://localhost/x") = WebSocket.InvalidRange);
+  ASSERT(WebSocket.Connect(ws, stream, "wss://localhost/x") = WebSocket.Unsupported);
+  Entropy.Break(TRUE); ASSERT(WebSocket.Connect(ws, stream, URL) = WebSocket.NoRandom); Entropy.Break(FALSE);
+  Entropy.Restart; ASSERT(WebSocket.Connect(ws, stream, URL) = WebSocket.Ok);
+  ASSERT((WebSocket.Receive(ws, got) = WebSocket.Ok) & (got.text = "hi"));
+  ASSERT(WebSocket.SendText(ws, "Hello") = WebSocket.Ok);
+  ASSERT(WebSocket.SendBytes(ws, Text.Encode("Hello")) = WebSocket.Ok);
+  ASSERT((WebSocket.Receive(ws, got) = WebSocket.Ok) & (got.text = ""));     (* a Ping came before it *)
+  ASSERT(WebSocket.Close(ws, 1000, "") = WebSocket.Ok); ASSERT(WebSocket.CloseCode(ws) = 1000); Over;
+
+  Launch(S.Masks); ASSERT(WebSocket.Connect(ws, stream, URL) = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.ProtocolError); Over;
+  Launch(S.Denies); ASSERT(WebSocket.Connect(ws, stream, URL) = WebSocket.Refused);
+  ASSERT(WebSocket.ResponseStatus(ws) = 401); Over;
+  Launch(S.Lies); ASSERT(WebSocket.Connect(ws, stream, URL) = WebSocket.BadReply); Over;
+  settings.handshakeMillis := 300; Launch(S.Silent);
+  ASSERT(WebSocket.ConnectWith(ws, stream, URL, settings) = WebSocket.TimedOut);
+  ASSERT((Millis() >= 299) & (Millis() < 2000)); Over;
+  Launch(S.Closes); ASSERT(WebSocket.Connect(ws, stream, URL) = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed);
+  ASSERT((WebSocket.CloseCode(ws) = 4000) & (WebSocket.CloseReason(ws) = "bye!")); Over;
+  (* Without random bytes nothing more can be sent, not even unmasked. *)
+  Launch(S.Mute); ASSERT(WebSocket.Connect(ws, stream, URL) = WebSocket.Ok);
+  Entropy.Break(TRUE); ASSERT(WebSocket.SendText(ws, "secret") = WebSocket.NoRandom); Entropy.Break(FALSE); Over
+END AsClient;
+
+(* Both sides are the library. *)
+PROCEDURE SendLarge(port: STRING);
+VAR server: IP.Endpoint; code: INTEGER; data: BYTES; settings: WebSocket.Settings;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, server)); code := TCP.Connect(stream, server);
+  ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)); settings.protocols := "b a";
+  ASSERT(WebSocket.ConnectWith(ws, stream, "ws://localhost/", settings) = WebSocket.Ok);
+  ASSERT(WebSocket.Protocol(ws) = "a"); data := Pattern(); ASSERT(WebSocket.SendBytes(ws, data) = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok);
+  ASSERT(got.data = data); ASSERT(WebSocket.Close(ws, 1000, "") = WebSocket.Ok)
+END SendLarge;
+
+PROCEDURE Echo;
+VAR settings: WebSocket.Settings;
+BEGIN
+  settings.protocols := "a c"; Launch(S.Large);
+  ASSERT(WebSocket.AcceptWith(ws, stream, WebSocket.NoOrigin, settings) = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Ok); ASSERT(LEN(got.data) = LargeSize);
+  ASSERT(WebSocket.SendBytes(ws, got.data) = WebSocket.Ok);
+  ASSERT(WebSocket.Receive(ws, got) = WebSocket.Closed); Over
+END Echo;
+
+PROCEDURE main(): INTEGER;
+VAR here: IP.Endpoint; scene, at, number: INTEGER; text: STRING;
+BEGIN
+  IF Process.Argument(0, text) = Process.Ok THEN
+    ASSERT(Text.ParseInt(text, scene, at) = 0); ASSERT(Process.Argument(1, port) = Process.Ok);
+    IF scene = S.Large THEN SendLarge(port) ELSE S.Play(scene, port) END
+  ELSE
+    ASSERT(Process.ProgramName(program) = Process.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:0", here));
+    ASSERT(TCP.Listen(listener, here, 8) = IO.Ok); ASSERT(TCP.Port(listener, number) = IO.Ok);
+    port := Text.FromInt(number);
+    ASSERT((WebSocket.Receive(ws, got) = WebSocket.Closed) & (WebSocket.CloseCode(ws) = 1006));
+    Start; ASSERT(WebSocket.NextStream(listener, stream, 100) = WebSocket.TimedOut);
+    ASSERT((Millis() >= 99) & (Millis() < 2000));
+    ASSERT(WebSocket.NextStream(listener, stream, -1) = WebSocket.InvalidRange);
+    AsServer; Paces; AsClient; Echo;
+    ASSERT(TCP.CloseListener(listener) = IO.Ok)
+  END
+RETURN 0 END main;
+END Main.

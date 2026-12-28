@@ -1,0 +1,30 @@
+(** Internal, and may change in any version. A time that begins anew as long as enough has moved in it. The time of the clock comes as a
+    parameter: whoever asks has looked once, and a test can say what time it is. *)
+MODULE WebSocket.Internal.Pace;
+IMPORT Time;
+
+CONST Never* = -1;    (* the rate of a time that ends whatever moves *)
+
+TYPE
+  Pace* = RECORD
+    due*, last*: Time.Instant; hasLast*: BOOLEAN;    (* it begins anew, but not after last *)
+    millis*, rate*, moved*: INTEGER
+  END;
+
+PROCEDURE RenewAt*(VAR p: Pace; now: Time.Instant);
+VAR span: Time.Duration;
+BEGIN
+  ASSERT(Time.Milliseconds(p.millis, span)); ASSERT(Time.Deadline(now, span, p.due)); p.moved := 0;
+  IF p.hasLast & Time.Expired(p.due, p.last) THEN p.due := p.last END
+END RenewAt;
+
+(* The time goes on, if need be anew. With a second look at the clock here, somebody who has moved enough would have to go if the time ran out
+   between the two. *)
+PROCEDURE InTimeAt*(VAR p: Pace; now: Time.Instant): BOOLEAN;
+VAR isLate: BOOLEAN;
+BEGIN
+  isLate := Time.Expired(now, p.due);
+  IF isLate & (p.rate # Never) & (p.moved * 1000 >= p.rate * p.millis) THEN RenewAt(p, now); isLate := Time.Expired(now, p.due) END   (* LIMITS.md#rate-times-time *)
+RETURN ~isLate
+END InTimeAt;
+END WebSocket.Internal.Pace.
