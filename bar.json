@@ -1,0 +1,387 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "FRAMES",
+      "statement": "Decodes masked and unmasked frames incrementally with ordered data chunks and control events.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "mask"
+      ]
+    },
+    {
+      "id": "REJECT",
+      "statement": "Rejects invalid masking, UTF-8 and nonminimal lengths without resuming a failed decoder.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "utf",
+        "length"
+      ]
+    },
+    {
+      "id": "OUTPUT",
+      "statement": "Builds masked client and unmasked server frames across partial drains, keeping control frames ordered and bounded.",
+      "clients": [
+        "output"
+      ],
+      "faults": [
+        "output-mask",
+        "output-length",
+        "output-close"
+      ]
+    },
+    {
+      "id": "UPGRADE",
+      "statement": "Admit only a validated opt-in HTTP upgrade with one canonical key and version, honoring origin policy and preserving pending output on failure.",
+      "clients": [
+        "handshake"
+      ],
+      "faults": [
+        "origin-policy",
+        "duplicate-key",
+        "guid",
+        "version-check",
+        "extensions"
+      ]
+    },
+    {
+      "id": "OWNED-UPGRADE",
+      "statement": "Validates an HTTP upgrade using caller-owned parser and response storage, rejects policy or storage errors before committing output, and preserves following frame bytes.",
+      "clients": [
+        "handshake-owned",
+        "readme-upgrade"
+      ],
+      "faults": [
+        "owned-origin",
+        "owned-storage"
+      ]
+    },
+    {
+      "id": "FRAGMENT-TEXT",
+      "statement": "Validates UTF-8 across fragmented text messages and rejects an incomplete final continuation.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "fragment-text"
+      ]
+    },
+    {
+      "id": "CLOSE-CODES",
+      "statement": "Rejects prohibited close codes on incoming and outgoing close frames.",
+      "clients": [
+        "self",
+        "output"
+      ],
+      "faults": [
+        "input-close-code",
+        "output-close-code"
+      ]
+    },
+    {
+      "id": "INVALID-PRESERVES",
+      "statement": "Invalid input and output ranges leave in-progress state intact for a valid retry.",
+      "clients": [
+        "self",
+        "output"
+      ],
+      "faults": [
+        "input-range",
+        "output-range"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "output",
+      "package": "tests/output",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "handshake",
+      "package": "tests/handshake",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "handshake-owned",
+      "package": "tests/handshake",
+      "main": "tests/handshake/Owned.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "readme-upgrade",
+      "package": "tests/handshake",
+      "main": "tests/handshake/Readme.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "mask",
+      "file": "src/WebSocket.ob",
+      "client": "self",
+      "old": "d.masked # (d.role = Server)",
+      "new": "d.masked = (d.role = Server)",
+      "caught": {
+        "at": "IF i < 6 THEN ASSERT(rc = W.NeedInput)"
+      }
+    },
+    {
+      "id": "utf",
+      "file": "src/WebSocket.ob",
+      "client": "self",
+      "old": "IF b < 128 THEN",
+      "new": "IF b < 256 THEN",
+      "caught": {
+        "at": "ASSERT((W.Feed(d, wire, 0, 3, out, n, e) = W.InvalidText) & (n = 3));"
+      }
+    },
+    {
+      "id": "length",
+      "file": "src/WebSocket.ob",
+      "client": "self",
+      "old": "(d.extTotal = 2) & (d.length < 126)",
+      "new": "(d.extTotal = 2) & (d.length < 125)",
+      "caught": {
+        "at": "ASSERT((W.Feed(d, wire, 0, 4, out, n, e) = W.ProtocolError) & (n = 4));"
+      }
+    },
+    {
+      "id": "output-mask",
+      "file": "src/WebSocket/Output.ob",
+      "client": "output",
+      "old": "c.mask[c.pos MOD 4]",
+      "new": "c.mask[(c.pos + 1) MOD 4]",
+      "caught": {
+        "at": "ASSERT(wire[i] = expected[i])"
+      }
+    },
+    {
+      "id": "output-length",
+      "file": "src/WebSocket/Output.ob",
+      "client": "output",
+      "old": "c.header[3] := count MOD 256",
+      "new": "c.header[3] := 0",
+      "caught": {
+        "at": "(n = 4) & (wire[0] = 130) & (wire[1] = 126) & (wire[2] = 0) & (wire[3] = 126)"
+      }
+    },
+    {
+      "id": "output-close",
+      "file": "src/WebSocket/Output.ob",
+      "client": "output",
+      "old": "ELSIF c.closeQueued THEN",
+      "new": "ELSIF FALSE THEN",
+      "caught": {
+        "at": "ASSERT((O.Drain(c, body, wire, 0, 1, n) = W.NeedOutput) & (n = 1));"
+      }
+    },
+    {
+      "id": "origin-policy",
+      "file": "src/WebSocket/Handshake.ob",
+      "client": "handshake",
+      "old": "HTTP.UpgradeReady(p) & originAllowed & (digest # NIL)",
+      "new": "HTTP.UpgradeReady(p) & TRUE & (digest # NIL)",
+      "caught": {
+        "at": "H.Accept(parser, headData, fields, FALSE, Fixture, writer, backing) = H.Rejected"
+      }
+    },
+    {
+      "id": "duplicate-key",
+      "file": "src/WebSocket/Handshake.ob",
+      "client": "handshake",
+      "old": "(check.keys = 1) & (check.versions = 1)",
+      "new": "(check.keys >= 1) & (check.versions = 1)",
+      "caught": {
+        "at": "H.Accept(parser, headData, fields, TRUE, Fixture, writer, backing) = H.Rejected"
+      }
+    },
+    {
+      "id": "guid",
+      "file": "src/WebSocket/Handshake.ob",
+      "client": "handshake",
+      "old": "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+      "new": "258EAFA5-E914-47DA-95CA-C5AB0DC85B12",
+      "caught": {
+        "at": "H.Accept(parser, headData, fields, TRUE, Fixture, writer, backing) = H.Ok"
+      }
+    },
+    {
+      "id": "version-check",
+      "file": "src/WebSocket/Handshake.ob",
+      "client": "handshake",
+      "old": "(check.version[0] = 49) & (check.version[1] = 51)",
+      "new": "(check.version[0] = 49) & (check.version[1] = 50)",
+      "caught": {
+        "at": "H.Accept(parser, headData, fields, TRUE, Fixture, writer, backing) = H.Ok"
+      }
+    },
+    {
+      "id": "extensions",
+      "file": "src/WebSocket/Handshake.ob",
+      "client": "handshake",
+      "old": "ELSIF kind = ForbiddenKind THEN check.forbidden := TRUE",
+      "new": "ELSIF kind = ForbiddenKind THEN check.forbidden := FALSE",
+      "caught": {
+        "at": "H.Accept(parser, headData, fields, TRUE, Fixture, writer, backing) = H.Rejected"
+      }
+    },
+    {
+      "id": "owned-origin",
+      "file": "src/WebSocket/Handshake.ob",
+      "client": "handshake-owned",
+      "old": "HTTP.UpgradeReady(p) & originAllowed & (digest # NIL)",
+      "new": "HTTP.UpgradeReady(p) & TRUE & (digest # NIL)",
+      "caught": {
+        "at": "ASSERT((H.Accept(parser, head, fields, FALSE, Fixture, writer, backing) = H.Rejected) & (calls = before));"
+      }
+    },
+    {
+      "id": "owned-storage",
+      "file": "src/WebSocket/Handshake.ob",
+      "client": "handshake-owned",
+      "old": "HTTP.HeaderAt(p, fields, i, namePart, valuePart)",
+      "new": "HTTP.HeaderAt(p, fields, 0, namePart, valuePart)",
+      "caught": {
+        "at": "ASSERT(H.Accept(parser, head, fields, TRUE, Refuse, writer, backing) = H.DigestFailed);"
+      }
+    },
+    {
+      "id": "fragment-text",
+      "file": "src/WebSocket.ob",
+      "client": "self",
+      "old": "IF d.final & (d.messageOpcode = 1) & (d.text.left # 0) THEN rc := InvalidText",
+      "new": "IF FALSE THEN rc := InvalidText",
+      "caught": {
+        "at": "ASSERT((W.Feed(d, wire, 0, 3, out, n, e) = W.InvalidText) & (wire[2] = 226));"
+      }
+    },
+    {
+      "id": "input-close-code",
+      "file": "src/WebSocket.ob",
+      "client": "self",
+      "old": "((code >= 1016) & (code < 3000))",
+      "new": "((code > 1016) & (code < 3000))",
+      "caught": {
+        "at": "ASSERT((W.Feed(d, wire, 0, 4, out, n, e) = W.ProtocolError) & (wire[3] = 248));"
+      }
+    },
+    {
+      "id": "output-close-code",
+      "file": "src/WebSocket/Output.ob",
+      "client": "output",
+      "old": "((code >= 1016) & (code < 3000))",
+      "new": "((code > 1016) & (code < 3000))",
+      "caught": {
+        "at": "ASSERT((O.Queue(c, 8, body, 0, 2, mask) = W.ProtocolError) & (body[1] = 248));"
+      }
+    },
+    {
+      "id": "input-range",
+      "file": "src/WebSocket.ob",
+      "client": "self",
+      "old": "(count > LEN(src)-start) THEN rc := InvalidInput",
+      "new": "(count > LEN(src)-start) THEN rc := InvalidInput; d.state := 0",
+      "caught": {
+        "at": "ASSERT((W.Feed(d, wire, 3, 1, out, n, e) = W.Ready) & (n = 1));"
+      }
+    },
+    {
+      "id": "output-range",
+      "file": "src/WebSocket/Output.ob",
+      "client": "output",
+      "old": "(room > LEN(dst) - offset) THEN rc := W.InvalidInput",
+      "new": "(room > LEN(dst) - offset) THEN rc := W.InvalidInput; c.active := FALSE",
+      "caught": {
+        "at": "ASSERT(O.Drain(c, body, wire, 0, 3, n) = W.Ready);"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  },
+  "borrowed": [],
+  "unnoticed": [
+    {
+      "file": "src/WebSocket/Handshake.ob",
+      "was": "BEGIN IF (b >= 65) & (b <= 90) THEN INC(b, 32) END",
+      "now": "BEGIN IF (b > 65) & (b <= 90) THEN INC(b, 32) END",
+      "why": "Lower is private and is used only to compare header names with the five fixed patterns in Kind. None of those patterns contains the letter a, so changing the folding of A cannot make a name match or cease matching any pattern."
+    },
+    {
+      "file": "src/WebSocket/Handshake.ob",
+      "was": "IF (status = Encoding.Ok) & (written = 28) THEN rc := Ok ELSE rc := DigestFailed END",
+      "now": "IF (status = Encoding.Ok) OR (written = 28) THEN rc := Ok ELSE rc := DigestFailed END",
+      "why": "The only call to Base64.Encode here supplies a 20-byte digest and a 28-byte destination, exactly the encoded size. The encoder therefore returns Ok and writes 28 bytes for every digest; both conditions are always true together."
+    }
+  ],
+  "performance": [
+    {
+      "id": "frames",
+      "statement": "Provisional target: decode at least 1000 batches of 1000 short text frames per second.",
+      "package": "benchmarks",
+      "unit": "thousand frames",
+      "small": 1000,
+      "large": 4000,
+      "at_least": 1000,
+      "memory_kb": 4000
+    }
+  ],
+  "jobs": [
+    {
+      "id": "hello",
+      "ask": "Decode a client-masked text frame and print its text.",
+      "input": "81 85 37 fa 21 3d 7f 9f 4d 51 58",
+      "expect": "Hello"
+    },
+    {
+      "id": "ping",
+      "ask": "Decode the unmasked ping frame 89 02 6f 6b and print its payload.",
+      "input": "89 02 6f 6b",
+      "expect": "ok"
+    },
+    {
+      "id": "invalid",
+      "ask": "Decode an unmasked client text frame as a server and print error if masking is refused.",
+      "input": "81 00",
+      "expect": "error"
+    },
+    {
+      "id": "owned-upgrade",
+      "ask": "Use HTTP caller-owned parser and writer storage to accept the supplied upgrade and print upgraded after the complete 101 response is drained. Supply a deterministic fixture digest callback: accept the 60-byte challenge ASCII dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11 and return digest bytes b3 7a 4f 2c c0 62 4f 16 90 f6 46 06 cf 38 59 45 b2 be c4 ea; refuse any other challenge.",
+      "input": "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+      "expect": "upgraded"
+    }
+  ]
+}

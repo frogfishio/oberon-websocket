@@ -1,0 +1,210 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Transport-independent incremental RFC 6455 frame decoder. *)
+MODULE WebSocket;
+CONST
+  Server* = 0; Client* = 1;
+  Ok* = 0; NeedInput* = 1; NeedOutput* = 2; Ready* = 3; Done* = 4;
+  InvalidInput* = 5; ProtocolError* = 6; InvalidText* = 7; TooLarge* = 8; Truncated* = 9;
+  Data* = 1; Ping* = 2; Pong* = 3; Close* = 4;
+  (* LIMITS.md#control-payload *)
+  ControlLimit = 125; (* RFC 6455 control frame payload bound. *)
+TYPE
+  (* LIMITS.md#frame-header *)
+  UTFState = RECORD left, low, high: INTEGER END;
+  (** One event; clear[0..count) holds the bytes until the caller reuses it. *)
+  Event* = RECORD
+    kind*, opcode*, length*, count*, closeCode*: INTEGER;
+    final*, first*, last*, continuation*: BOOLEAN
+  END;
+  (** Bounded frame and fragmented-message state; retains no caller arrays. *)
+  Decoder* = RECORD
+    role, frameLimit, messageLimit, status, state: INTEGER;
+    opcode, messageOpcode, messageSize, length, remaining, offset: INTEGER;
+    extLeft, extTotal, maskCount, controlCount: INTEGER;
+    masked, final, fragmented, first: BOOLEAN;
+    (* LIMITS.md#frame-header *)
+    mask: ARRAY 4 OF BYTE; control: ARRAY ControlLimit OF BYTE;
+    text: UTFState
+  END;
+
+(** Reset a decoder. The role identifies the receiver, not the sender. *)
+PROCEDURE Open*(VAR d: Decoder; role, frameLimit, messageLimit: INTEGER): INTEGER;
+VAR fresh: Decoder; rc: INTEGER;
+BEGIN
+  rc := InvalidInput;
+  IF ((role = Server) OR (role = Client)) & (frameLimit >= 0) & (messageLimit >= 0) THEN
+    d := fresh; d.role := role; d.frameLimit := frameLimit; d.messageLimit := messageLimit; rc := Ok
+  END
+RETURN rc END Open;
+
+(* XOR two payload bytes for frame masking. *)
+PROCEDURE Xor(a, b: INTEGER): INTEGER;
+RETURN ORD(BITS(a) / BITS(b)) END Xor;
+
+(* Restrict the first continuation to exclude overlong, surrogate and > U+10FFFF. *)
+PROCEDURE Utf(VAR u: UTFState; b: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  IF u.left = 0 THEN
+    IF b < 128 THEN
+    ELSIF (b >= 194) & (b <= 223) THEN u.left := 1; u.low := 128; u.high := 191
+    ELSIF (b >= 224) & (b <= 239) THEN
+      u.left := 2; u.low := 128; u.high := 191;
+      IF b = 224 THEN u.low := 160 ELSIF b = 237 THEN u.high := 159 END
+    ELSIF (b >= 240) & (b <= 244) THEN
+      u.left := 3; u.low := 128; u.high := 191;
+      IF b = 240 THEN u.low := 144 ELSIF b = 244 THEN u.high := 143 END
+    ELSE ok := FALSE END
+  ELSIF (b < u.low) OR (b > u.high) THEN ok := FALSE
+  ELSE DEC(u.left); u.low := 128; u.high := 191 END
+RETURN ok END Utf;
+
+(* LIMITS.md#close-payload *)
+PROCEDURE CloseValid(d: Decoder; VAR code: INTEGER): INTEGER;
+VAR i, rc: INTEGER; u: UTFState; ok: BOOLEAN;
+BEGIN
+  code := 0; rc := Ok;
+  IF d.controlCount = 1 THEN rc := ProtocolError
+  ELSIF d.controlCount >= 2 THEN
+    code := d.control[0] * 256 + d.control[1];
+    IF (code < 1000) OR (code >= 5000) OR (code = 1004) OR (code = 1005) OR
+       (code = 1006) OR (code = 1015) OR ((code = 1010) & (d.role = Client)) OR ((code >= 1016) & (code < 3000)) THEN rc := ProtocolError
+    ELSE
+      i := 2; WHILE (i < d.controlCount) & (rc = Ok) DO
+        ok := Utf(u, d.control[i]); IF ~ok THEN rc := InvalidText END; INC(i)
+      END;
+      IF (rc = Ok) & (u.left # 0) THEN rc := InvalidText END
+    END
+  END
+RETURN rc END CloseValid;
+
+(* Commit the accepted header only once its length is fully known. LIMITS.md#frame-header *)
+PROCEDURE Header(VAR d: Decoder): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  rc := Ok;
+  IF (d.opcode >= 8) & (~d.final OR (d.length > ControlLimit)) THEN rc := ProtocolError
+  ELSIF d.length > d.frameLimit THEN rc := TooLarge
+  ELSIF d.opcode < 8 THEN
+    IF d.opcode = 0 THEN
+      IF ~d.fragmented THEN rc := ProtocolError END
+    ELSIF d.fragmented THEN rc := ProtocolError
+    ELSE d.messageOpcode := d.opcode; d.messageSize := 0; d.text.left := 0 END;
+    IF (rc = Ok) & (d.length > d.messageLimit - d.messageSize) THEN rc := TooLarge
+    ELSIF rc = Ok THEN d.messageSize := d.messageSize + d.length END
+  END;
+  IF rc = Ok THEN
+    d.remaining := d.length; d.offset := 0; d.first := TRUE; d.controlCount := 0;
+    IF d.masked THEN d.maskCount := 0; d.state := 3 ELSE d.state := 4 END
+  END
+RETURN rc END Header;
+
+(** Feed one span. Ready publishes one event; no source or output is retained.
+    first/last identify chunks within a frame; final is the wire FIN bit;
+    continuation identifies opcode 0. Text chunks are provisional until the
+    final message event validates the complete UTF-8 sequence. Clear arrays
+    must not overlap src. LIMITS.md#frame-header *)
+PROCEDURE Feed*(VAR d: Decoder; src: ARRAY OF BYTE; start, count: INTEGER;
+                VAR clear: ARRAY OF BYTE; VAR consumed: INTEGER; VAR event: Event): INTEGER;
+VAR rc, b, value, output, code, i: INTEGER; done, ok: BOOLEAN; e: Event;
+BEGIN
+  consumed := 0; rc := Ok; output := 0; done := FALSE;
+  IF (start < 0) OR (start > LEN(src)) OR (count < 0) OR (count > LEN(src)-start) THEN rc := InvalidInput
+  ELSIF d.status # Ok THEN rc := d.status END;
+  WHILE (rc = Ok) & ~done DO
+    IF d.state = 5 THEN
+      IF LEN(clear) < d.controlCount THEN rc := NeedOutput
+      ELSE
+        code := 0;
+        IF d.opcode = 8 THEN rc := CloseValid(d, code) END;
+        IF rc = Ok THEN
+          FOR i := 0 TO d.controlCount-1 DO clear[i] := d.control[i] END;
+          e.kind := Ping; IF d.opcode = 10 THEN e.kind := Pong ELSIF d.opcode = 8 THEN e.kind := Close END;
+          e.opcode := d.opcode; e.length := d.length; e.count := d.controlCount; e.closeCode := code;
+          e.final := TRUE; e.first := TRUE; e.last := TRUE; e.continuation := FALSE;
+          event := e; d.state := 0; IF d.opcode = 8 THEN d.status := Done END;
+          rc := Ready; done := TRUE
+        END
+      END
+    ELSIF d.state = 4 THEN
+      IF d.opcode >= 8 THEN
+        IF d.remaining = 0 THEN d.state := 5
+        ELSIF consumed = count THEN rc := NeedInput
+        ELSE
+          value := src[start+consumed]; INC(consumed);
+          IF d.masked THEN value := Xor(value, d.mask[d.offset MOD 4]) END;
+          d.control[d.controlCount] := value; INC(d.controlCount); INC(d.offset); DEC(d.remaining)
+        END
+      ELSIF d.remaining = 0 THEN
+        IF d.final & (d.messageOpcode = 1) & (d.text.left # 0) THEN rc := InvalidText
+        ELSE
+          e.kind := Data; e.opcode := d.messageOpcode; e.length := d.length; e.count := output; e.closeCode := 0;
+          e.final := d.final; e.first := d.first; e.last := TRUE; e.continuation := d.opcode = 0;
+          event := e; d.fragmented := ~d.final; d.state := 0; rc := Ready; done := TRUE
+        END
+      ELSIF output = LEN(clear) THEN
+        IF output = 0 THEN rc := NeedOutput
+        ELSE
+          e.kind := Data; e.opcode := d.messageOpcode; e.length := d.length; e.count := output; e.closeCode := 0;
+          e.final := d.final; e.first := d.first; e.last := FALSE; e.continuation := d.opcode = 0;
+          event := e; d.first := FALSE; rc := Ready; done := TRUE
+        END
+      ELSIF consumed = count THEN
+        IF output = 0 THEN rc := NeedInput
+        ELSE
+          e.kind := Data; e.opcode := d.messageOpcode; e.length := d.length; e.count := output; e.closeCode := 0;
+          e.final := d.final; e.first := d.first; e.last := FALSE; e.continuation := d.opcode = 0;
+          event := e; d.first := FALSE; rc := Ready; done := TRUE
+        END
+      ELSE
+        value := src[start+consumed]; INC(consumed);
+        IF d.masked THEN value := Xor(value, d.mask[d.offset MOD 4]) END;
+        IF d.messageOpcode = 1 THEN ok := Utf(d.text, value) ELSE ok := TRUE END;
+        IF ~ok THEN rc := InvalidText
+        ELSE clear[output] := value; INC(output); INC(d.offset); DEC(d.remaining) END
+      END
+    ELSIF consumed = count THEN rc := NeedInput
+    ELSE
+      b := src[start+consumed]; INC(consumed);
+      CASE d.state OF
+        0: d.final := b >= 128; d.opcode := b MOD 16;
+           IF ((b DIV 16) MOD 8 # 0) OR ~((d.opcode = 0) OR (d.opcode = 1) OR (d.opcode = 2) OR
+             (d.opcode = 8) OR (d.opcode = 9) OR (d.opcode = 10)) THEN rc := ProtocolError
+           ELSIF (d.opcode >= 8) & ~d.final THEN rc := ProtocolError
+           ELSE d.state := 1 END
+      | 1: d.masked := b >= 128;
+           IF d.masked # (d.role = Server) THEN rc := ProtocolError
+           ELSE
+             b := b MOD 128;
+             IF (d.opcode >= 8) & (b >= 126) THEN rc := ProtocolError
+             ELSIF b < 126 THEN d.length := b; rc := Header(d)
+             ELSE d.length := 0; d.extLeft := 2; IF b = 127 THEN d.extLeft := 8 END;
+               d.extTotal := d.extLeft; d.state := 2 END
+           END
+      | 2: (* The first of eight bytes has only seven payload bits; the
+              remaining seven bytes cannot exceed signed INTEGER range. *)
+           IF (d.extLeft = 8) & (b >= 128) THEN rc := ProtocolError
+           ELSE
+             d.length := d.length * 256 + b; DEC(d.extLeft);
+             IF d.extLeft = 0 THEN
+               IF ((d.extTotal = 2) & (d.length < 126)) OR ((d.extTotal = 8) & (d.length < 65536)) THEN rc := ProtocolError
+               ELSE rc := Header(d) END
+             END
+           END
+      | 3: d.mask[d.maskCount] := b; INC(d.maskCount); IF d.maskCount = 4 THEN d.state := 4 END
+      END
+    END
+  END;
+  IF (rc = ProtocolError) OR (rc = InvalidText) OR (rc = TooLarge) THEN d.status := rc END
+RETURN rc END Feed;
+
+(** Finish input at a frame boundary; an incomplete message is truncated. *)
+PROCEDURE Finish*(VAR d: Decoder): INTEGER;
+BEGIN
+  IF d.status = Ok THEN
+    IF (d.state = 0) & ~d.fragmented THEN d.status := Done ELSE d.status := Truncated END
+  END
+RETURN d.status END Finish;
+END WebSocket.

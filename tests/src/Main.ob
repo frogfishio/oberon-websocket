@@ -1,0 +1,182 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT W := WebSocket;
+PROCEDURE Masked;
+VAR d: W.Decoder; e: W.Event; wire: ARRAY 11 OF BYTE; out: ARRAY 1 OF BYTE;
+    i, n, rc, total: INTEGER;
+BEGIN
+  wire[0] := 129; wire[1] := 133; wire[2] := 55; wire[3] := 250; wire[4] := 33; wire[5] := 61;
+  wire[6] := 127; wire[7] := 159; wire[8] := 77; wire[9] := 81; wire[10] := 88;
+  ASSERT(W.Open(d, W.Server, 5, 5) = W.Ok); total := 0;
+  FOR i := 0 TO 10 DO
+    rc := W.Feed(d, wire, i, 1, out, n, e); ASSERT(n = 1);
+    IF i < 6 THEN ASSERT(rc = W.NeedInput)
+    ELSE
+      ASSERT((rc = W.Ready) & (e.kind = W.Data) & (e.opcode = 1) & (e.final) & (e.count = 1));
+      CASE i OF 6: ASSERT(out[0] = 72) | 7: ASSERT(out[0] = 101) | 8: ASSERT(out[0] = 108)
+      | 9: ASSERT(out[0] = 108) | 10: ASSERT(out[0] = 111) END;
+      IF i = 6 THEN ASSERT(e.first) ELSE ASSERT(~e.first) END;
+      IF i = 10 THEN ASSERT(e.last) ELSE ASSERT(~e.last) END; INC(total)
+    END
+  END;
+  ASSERT(total = 5); ASSERT(W.Finish(d) = W.Done)
+END Masked;
+
+PROCEDURE Fragmented;
+VAR d: W.Decoder; e: W.Event; wire: ARRAY 16 OF BYTE; out: ARRAY 4 OF BYTE;
+    n, rc: INTEGER;
+BEGIN
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  wire[0] := 1; wire[1] := 1; wire[2] := 226;
+  rc := W.Feed(d, wire, 0, 3, out, n, e);
+  ASSERT((rc = W.Ready) & (n = 3) & (e.kind = W.Data) & ~e.final & e.first & e.last & ~e.continuation);
+  wire[0] := 137; wire[1] := 2; wire[2] := 111; wire[3] := 107;
+  rc := W.Feed(d, wire, 0, 4, out, n, e);
+  ASSERT((rc = W.Ready) & (e.kind = W.Ping) & (e.count = 2) & (out[0] = 111) & (out[1] = 107));
+  wire[0] := 128; wire[1] := 2; wire[2] := 130; wire[3] := 172;
+  rc := W.Feed(d, wire, 0, 4, out, n, e);
+  ASSERT((rc = W.Ready) & e.continuation & e.final & e.last & (e.opcode = 1) & (e.count = 2));
+  ASSERT((out[0] = 130) & (out[1] = 172)); ASSERT(W.Finish(d) = W.Done)
+END Fragmented;
+
+PROCEDURE Errors;
+VAR d: W.Decoder; e: W.Event; wire: ARRAY 16 OF BYTE; out: ARRAY 1 OF BYTE; larger: ARRAY 4 OF BYTE;
+    n, rc: INTEGER;
+BEGIN
+  ASSERT(W.Open(d, W.Server, 10, 10) = W.Ok); wire[0] := 129; wire[1] := 1;
+  ASSERT(W.Feed(d, wire, 0, 2, out, n, e) = W.ProtocolError);
+  ASSERT(W.Feed(d, wire, 0, 0, out, n, e) = W.ProtocolError); ASSERT(W.Finish(d) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 100000, 100000) = W.Ok); wire[0] := 130; wire[1] := 126; wire[2] := 0; wire[3] := 125;
+  ASSERT((W.Feed(d, wire, 0, 4, out, n, e) = W.ProtocolError) & (n = 4));
+  ASSERT(W.Open(d, W.Client, 100000, 100000) = W.Ok); wire[1] := 127;
+  wire[2] := 0; wire[3] := 0; wire[4] := 0; wire[5] := 0; wire[6] := 0; wire[7] := 0; wire[8] := 255; wire[9] := 255;
+  ASSERT(W.Feed(d, wire, 0, 10, out, n, e) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 0, 0) = W.Ok); wire[0] := 9; wire[1] := 0;
+  ASSERT(W.Feed(d, wire, 0, 2, out, n, e) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 137; wire[1] := 126;
+  ASSERT(W.Feed(d, wire, 0, 2, out, n, e) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 128; wire[1] := 0;
+  ASSERT(W.Feed(d, wire, 0, 2, out, n, e) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 129; wire[1] := 1; wire[2] := 255;
+  ASSERT((W.Feed(d, wire, 0, 3, out, n, e) = W.InvalidText) & (n = 3));
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 136; wire[1] := 2; wire[2] := 3; wire[3] := 242;
+  ASSERT(W.Feed(d, wire, 0, 4, out, n, e) = W.NeedOutput);
+  ASSERT(W.Feed(d, wire, 0, 0, larger, n, e) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 137; wire[1] := 2; wire[2] := 111; wire[3] := 107;
+  ASSERT(W.Feed(d, wire, 0, 4, out, n, e) = W.NeedOutput);
+  ASSERT((W.Feed(d, wire, 0, 0, larger, n, e) = W.Ready) & (n = 0) & (e.kind = W.Ping) & (larger[1] = 107));
+  ASSERT(W.Open(d, W.Client, 10, 1) = W.Ok); wire[0] := 1; wire[1] := 1; wire[2] := 97;
+  ASSERT(W.Feed(d, wire, 0, 3, out, n, e) = W.Ready);
+  wire[0] := 128; wire[1] := 1; wire[2] := 98;
+  ASSERT(W.Feed(d, wire, 0, 3, out, n, e) = W.TooLarge);
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 129; wire[1] := 1; wire[2] := 226;
+  ASSERT((W.Feed(d, wire, 0, 3, out, n, e) = W.InvalidText) & (wire[2] = 226));
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 136; wire[1] := 0;
+  ASSERT((W.Feed(d, wire, 0, 2, out, n, e) = W.Ready) & (e.kind = W.Close) & (e.count = 0));
+  ASSERT(W.Feed(d, wire, 0, 0, out, n, e) = W.Done);
+  ASSERT(W.Open(d, W.Server, 10, 10) = W.Ok); wire[0] := 129; wire[1] := 128; wire[2] := 1;
+  rc := W.Feed(d, wire, 0, 3, out, n, e); ASSERT((rc = W.NeedInput) & (W.Finish(d) = W.Truncated))
+END Errors;
+
+(* Feed the canonical client frame at every two-fragment split. *)
+PROCEDURE Splits;
+VAR d: W.Decoder; e: W.Event; wire: ARRAY 11 OF BYTE; out: ARRAY 5 OF BYTE;
+    want: ARRAY 5 OF BYTE; cut, part, pos, stop, n, rc, got, i, turns: INTEGER;
+BEGIN
+  wire[0] := 129; wire[1] := 133; wire[2] := 55; wire[3] := 250; wire[4] := 33; wire[5] := 61;
+  wire[6] := 127; wire[7] := 159; wire[8] := 77; wire[9] := 81; wire[10] := 88;
+  want[0] := 72; want[1] := 101; want[2] := 108; want[3] := 108; want[4] := 111;
+  FOR cut := 0 TO 11 DO
+    ASSERT(W.Open(d, W.Server, 5, 5) = W.Ok); pos := 0; got := 0; turns := 0;
+    FOR part := 0 TO 1 DO
+      stop := cut; IF part = 1 THEN stop := 11 END;
+      WHILE pos < stop DO
+        INC(turns); ASSERT(turns <= 24);
+        rc := W.Feed(d, wire, pos, stop - pos, out, n, e); ASSERT(n > 0); INC(pos, n);
+        IF rc = W.Ready THEN
+          FOR i := 0 TO e.count - 1 DO ASSERT(out[i] = want[got]); INC(got) END
+        ELSE ASSERT(rc = W.NeedInput) END
+      END
+    END;
+    ASSERT(got = 5); ASSERT(W.Finish(d) = W.Done)
+  END
+END Splits;
+
+PROCEDURE ExtraErrors;
+VAR d: W.Decoder; e: W.Event; wire: ARRAY 10 OF BYTE; out: ARRAY 8 OF BYTE; n, i: INTEGER;
+BEGIN
+  ASSERT(W.Open(d, W.Client, 100000, 100000) = W.Ok);
+  wire[0] := 130; wire[1] := 127; wire[2] := 128;
+  FOR i := 3 TO 9 DO wire[i] := 0 END;
+  ASSERT(W.Feed(d, wire, 0, 10, out, n, e) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 100000, 100000) = W.Ok);
+  wire[2] := 127; FOR i := 3 TO 9 DO wire[i] := 255 END;
+  ASSERT((W.Feed(d, wire, 0, 10, out, n, e) = W.TooLarge) & (n = 10));
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 131; wire[1] := 0;
+  ASSERT(W.Feed(d, wire, 0, 2, out, n, e) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 193;
+  ASSERT(W.Feed(d, wire, 0, 2, out, n, e) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[0] := 136; wire[1] := 2; wire[2] := 3; wire[3] := 232;
+  ASSERT(W.Feed(d, wire, 0, 4, out, n, e) = W.Ready);
+  ASSERT((e.kind = W.Close) & (e.closeCode = 1000) & (e.count = 2));
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[3] := 237;
+  ASSERT(W.Feed(d, wire, 0, 4, out, n, e) = W.ProtocolError);
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok); wire[1] := 3; wire[3] := 232; wire[4] := 255;
+  ASSERT(W.Feed(d, wire, 0, 5, out, n, e) = W.InvalidText)
+END ExtraErrors;
+
+(* UTF-8 boundaries and exact-sized control output. *)
+PROCEDURE Boundaries;
+VAR d: W.Decoder; e: W.Event; wire: ARRAY 8 OF BYTE; out: ARRAY 2 OF BYTE; n: INTEGER;
+BEGIN
+  (* An invalid call leaves an in-progress frame and event intact. *)
+  wire[0] := 130; wire[1] := 2; wire[2] := 65; wire[3] := 66;
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  ASSERT(W.Feed(d, wire, 0, 3, out, n, e) = W.Ready);
+  ASSERT((e.count = 1) & ~e.last);
+  ASSERT(W.Feed(d, wire, -1, 1, out, n, e) = W.InvalidInput);
+  ASSERT((n = 0) & (e.count = 1) & ~e.last);
+  ASSERT((W.Feed(d, wire, 3, 1, out, n, e) = W.Ready) & (n = 1));
+  ASSERT(e.last & (out[0] = 66));
+  (* A final continuation cannot end an incomplete UTF-8 sequence. *)
+  wire[0] := 1; wire[1] := 1; wire[2] := 226;
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  ASSERT(W.Feed(d, wire, 0, 3, out, n, e) = W.Ready);
+  wire[0] := 128; wire[1] := 1; wire[2] := 130;
+  ASSERT((W.Feed(d, wire, 0, 3, out, n, e) = W.InvalidText) & (wire[2] = 130));
+  wire[0] := 129; wire[1] := 1; wire[2] := 128;
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  ASSERT(W.Feed(d, wire, 0, 3, out, n, e) = W.InvalidText);
+  (* Input ends before the output buffer or the data frame. *)
+  wire[0] := 130; wire[1] := 2; wire[2] := 65; wire[3] := 66;
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  ASSERT(W.Feed(d, wire, 0, 3, out, n, e) = W.Ready);
+  ASSERT((n = 3) & (e.count = 1) & ~e.last & (out[0] = 65));
+  ASSERT(W.Feed(d, wire, 3, 1, out, n, e) = W.Ready);
+  ASSERT((n = 1) & e.last & (out[0] = 66));
+  wire[0] := 129;
+  wire[1] := 3; wire[2] := 224; wire[3] := 160; wire[4] := 128;
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  ASSERT(W.Feed(d, wire, 0, 5, out, n, e) = W.Ready); ASSERT(~e.last);
+  ASSERT(W.Feed(d, wire, n, 5 - n, out, n, e) = W.Ready); ASSERT(e.last);
+  wire[1] := 4; wire[2] := 240; wire[3] := 144; wire[4] := 128; wire[5] := 128;
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  ASSERT(W.Feed(d, wire, 0, 6, out, n, e) = W.Ready); ASSERT(~e.last);
+  ASSERT(W.Feed(d, wire, n, 6 - n, out, n, e) = W.Ready); ASSERT(e.last);
+  wire[1] := 3; wire[2] := 224; wire[3] := 159; wire[4] := 128;
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  ASSERT(W.Feed(d, wire, 0, 5, out, n, e) = W.InvalidText);
+  wire[0] := 136; wire[1] := 2; wire[2] := 3; wire[3] := 248;
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  ASSERT((W.Feed(d, wire, 0, 4, out, n, e) = W.ProtocolError) & (wire[3] = 248));
+  wire[0] := 137; wire[2] := 111; wire[3] := 107;
+  ASSERT(W.Open(d, W.Client, 10, 10) = W.Ok);
+  ASSERT(W.Feed(d, wire, 0, 4, out, n, e) = W.Ready);
+  ASSERT((e.kind = W.Ping) & (out[1] = 107))
+END Boundaries;
+
+PROCEDURE main(): INTEGER;
+BEGIN Masked; Fragmented; Errors; Splits; ExtraErrors; Boundaries
+RETURN 0 END main;
+END Main.

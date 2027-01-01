@@ -1,0 +1,16 @@
+[package]
+name = "@oberon/websocket"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Bounded WebSocket framing and opt-in server HTTP upgrade."
+keywords = ["oberon", "oberon-07z", "websocket"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "LICENSE"]
+
+[dependencies]
+"@oberon/http" = "=0.1.0"
+"@oberon/encoding" = "=0.1.0"
+"@oberon/stdlib" = "=1.0.0"

@@ -1,0 +1,169 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Bounded RFC 6455 frame output. The transport and client mask entropy belong to the caller. *)
+MODULE WebSocket.Output;
+IMPORT W := WebSocket;
+(* LIMITS.md#control-payload *)
+CONST ControlLimit = 125;
+  (* LIMITS.md#frame-header *)
+  HeaderLimit = 14;
+TYPE
+  UTFState = RECORD left, low, high: INTEGER END;
+  (** One sender with an active frame and one queued pong and close. *)
+  Cursor* = RECORD
+    role, opcode, start, count, pos, headerSize, headerPos: INTEGER;
+    active, closed, closeQueued, pongQueued, control: BOOLEAN;
+    (* LIMITS.md#frame-header *)
+    header: ARRAY HeaderLimit OF BYTE; mask: ARRAY 4 OF BYTE;
+    pong, close, payload: ARRAY ControlLimit OF BYTE;
+    (* LIMITS.md#frame-header *)
+    pongMask, closeMask: ARRAY 4 OF BYTE;
+    pongSize, closeSize: INTEGER
+  END;
+
+(* Validate one UTF-8 byte and retain continuation state. *)
+PROCEDURE Utf(VAR u: UTFState; b: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  IF u.left = 0 THEN
+    IF b < 128 THEN
+    ELSIF (b >= 194) & (b <= 223) THEN u.left := 1; u.low := 128; u.high := 191
+    ELSIF (b >= 224) & (b <= 239) THEN
+      u.left := 2; u.low := 128; u.high := 191;
+      IF b = 224 THEN u.low := 160 ELSIF b = 237 THEN u.high := 159 END
+    ELSIF (b >= 240) & (b <= 244) THEN
+      u.left := 3; u.low := 128; u.high := 191;
+      IF b = 240 THEN u.low := 144 ELSIF b = 244 THEN u.high := 143 END
+    ELSE ok := FALSE END
+  ELSIF (b < u.low) OR (b > u.high) THEN ok := FALSE
+  ELSE DEC(u.left); u.low := 128; u.high := 191 END
+RETURN ok END Utf;
+
+(* Validate a complete text or close-reason byte span. *)
+PROCEDURE TextValid(body: ARRAY OF BYTE; start, count: INTEGER): BOOLEAN;
+VAR state: UTFState; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := 0; ok := TRUE;
+  WHILE ok & (i < count) DO ok := Utf(state, body[start + i]); INC(i) END;
+  ok := ok & (state.left = 0)
+RETURN ok END TextValid;
+
+(* Check a caller-provided body range without overflow. *)
+PROCEDURE Range(body: ARRAY OF BYTE; start, count: INTEGER): BOOLEAN;
+RETURN (start >= 0) & (start <= LEN(body)) & (count >= 0) & (count <= LEN(body) - start) END Range;
+
+(** Initialize sender role; a client must provide a fresh unpredictable mask per frame. *)
+PROCEDURE Open*(VAR c: Cursor; role: INTEGER): INTEGER;
+VAR fresh: Cursor; rc: INTEGER;
+BEGIN
+  rc := W.InvalidInput;
+  IF (role = W.Server) OR (role = W.Client) THEN c := fresh; c.role := role; rc := W.Ok END
+RETURN rc END Open;
+
+(* Construct the minimal frame header once, retaining the supplied mask. *)
+(* LIMITS.md#frame-header *)
+PROCEDURE Header(VAR c: Cursor; opcode, count: INTEGER; mask: ARRAY OF BYTE);
+VAR i, n, flag: INTEGER;
+BEGIN
+  c.opcode := opcode; c.count := count; c.pos := 0; c.headerPos := 0;
+  c.header[0] := 128 + opcode; flag := 0; IF c.role = W.Client THEN flag := 128 END;
+  IF count < 126 THEN c.header[1] := flag + count; c.headerSize := 2
+  ELSIF count <= 65535 THEN
+    c.header[1] := flag + 126; c.header[2] := count DIV 256; c.header[3] := count MOD 256; c.headerSize := 4
+  ELSE
+    c.header[1] := flag + 127; n := count;
+    FOR i := 9 TO 2 BY -1 DO c.header[i] := n MOD 256; n := n DIV 256 END;
+    c.headerSize := 10
+  END;
+  IF c.role = W.Client THEN
+    FOR i := 0 TO 3 DO c.mask[i] := mask[i]; c.header[c.headerSize + i] := mask[i] END;
+    INC(c.headerSize, 4)
+  END;
+  c.active := TRUE
+END Header;
+
+(** Start one complete text (opcode 1) or binary (opcode 2) message. The caller
+    keeps the selected body bytes immutable and supplies that same array to Drain
+    until the frame completes. No source reference is retained. LIMITS.md#frame-header *)
+PROCEDURE Start*(VAR c: Cursor; opcode: INTEGER; body: ARRAY OF BYTE; start, count: INTEGER; mask: ARRAY OF BYTE): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  rc := W.Ok;
+  IF c.closed OR c.closeQueued OR (c.active & (c.opcode = 8)) THEN rc := W.Done
+  ELSIF c.active OR c.pongQueued THEN rc := W.NeedOutput
+  ELSIF ((opcode # 1) & (opcode # 2)) OR ~Range(body, start, count) OR ((c.role = W.Client) & (LEN(mask) < 4)) THEN rc := W.InvalidInput
+  ELSIF (opcode = 1) & ~TextValid(body, start, count) THEN rc := W.InvalidText
+  ELSE c.control := FALSE; c.start := start; Header(c, opcode, count, mask) END
+RETURN rc END Start;
+
+(** Queue a pong (opcode 10) or close (opcode 8); bytes and mask are copied.
+    Close takes priority at the next frame boundary and discards a queued pong.
+    LIMITS.md#frame-header LIMITS.md#close-payload *)
+PROCEDURE Queue*(VAR c: Cursor; opcode: INTEGER; body: ARRAY OF BYTE; start, count: INTEGER; mask: ARRAY OF BYTE): INTEGER;
+VAR rc, i, code: INTEGER;
+BEGIN
+  rc := W.Ok;
+  IF c.closed OR c.closeQueued OR (c.active & (c.opcode = 8)) THEN rc := W.Done
+  ELSIF ((opcode # 8) & (opcode # 10)) OR ~Range(body, start, count) OR (count > ControlLimit) OR
+        ((c.role = W.Client) & (LEN(mask) < 4)) THEN rc := W.InvalidInput
+  ELSIF (opcode = 10) & c.pongQueued THEN rc := W.NeedOutput
+  ELSIF (opcode = 8) & (count = 1) THEN rc := W.ProtocolError
+  ELSIF (opcode = 8) & (count >= 2) THEN
+    code := body[start] * 256 + body[start + 1];
+    IF (code < 1000) OR (code >= 5000) OR (code = 1004) OR (code = 1005) OR (code = 1006) OR
+       (code = 1015) OR ((code = 1010) & (c.role = W.Server)) OR ((code >= 1016) & (code < 3000)) THEN rc := W.ProtocolError
+    ELSIF ~TextValid(body, start + 2, count - 2) THEN rc := W.InvalidText END
+  END;
+  IF rc = W.Ok THEN
+    IF opcode = 8 THEN
+      FOR i := 0 TO count - 1 DO c.close[i] := body[start + i] END;
+      IF c.role = W.Client THEN FOR i := 0 TO 3 DO c.closeMask[i] := mask[i] END END;
+      c.closeSize := count; c.closeQueued := TRUE; c.pongQueued := FALSE
+    ELSE
+      FOR i := 0 TO count - 1 DO c.pong[i] := body[start + i] END;
+      IF c.role = W.Client THEN FOR i := 0 TO 3 DO c.pongMask[i] := mask[i] END END;
+      c.pongSize := count; c.pongQueued := TRUE
+    END
+  END
+RETURN rc END Queue;
+
+(** Copy the next wire prefix into dst. Calls may end at any byte; body is
+    needed only for a pending data frame. dst must not overlap body. *)
+PROCEDURE Drain*(VAR c: Cursor; body: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE; offset, room: INTEGER; VAR written: INTEGER): INTEGER;
+VAR rc, i, value: INTEGER; finished: BOOLEAN;
+BEGIN
+  rc := W.Ok;
+  IF (offset < 0) OR (room < 0) OR (offset > LEN(dst)) OR (room > LEN(dst) - offset) THEN rc := W.InvalidInput
+  ELSIF c.active & ~c.control & ~Range(body, c.start, c.count) THEN rc := W.InvalidInput
+  ELSE
+    written := 0; finished := FALSE;
+    IF ~c.active THEN
+      IF (room = 0) & (c.closeQueued OR c.pongQueued) THEN rc := W.NeedOutput
+      ELSIF c.closeQueued THEN
+        c.closeQueued := FALSE; c.control := TRUE; c.start := 0;
+        FOR i := 0 TO c.closeSize - 1 DO c.payload[i] := c.close[i] END;
+        Header(c, 8, c.closeSize, c.closeMask)
+      ELSIF c.pongQueued THEN
+        c.pongQueued := FALSE; c.control := TRUE; c.start := 0;
+        FOR i := 0 TO c.pongSize - 1 DO c.payload[i] := c.pong[i] END;
+        Header(c, 10, c.pongSize, c.pongMask)
+      ELSIF c.closed THEN rc := W.Done
+      ELSE rc := W.NeedInput END
+    END;
+    WHILE (rc = W.Ok) & (written < room) & ~finished DO
+      IF c.headerPos < c.headerSize THEN
+        dst[offset + written] := c.header[c.headerPos]; INC(c.headerPos); INC(written)
+      ELSIF c.pos < c.count THEN
+        IF c.control THEN value := c.payload[c.pos] ELSE value := body[c.start + c.pos] END;
+        IF c.role = W.Client THEN value := ORD(BITS(value) / BITS(c.mask[c.pos MOD 4])) END;
+        dst[offset + written] := value; INC(c.pos); INC(written)
+      ELSE finished := TRUE END
+    END;
+    IF c.active & (c.headerPos = c.headerSize) & (c.pos = c.count) THEN
+      c.active := FALSE; IF c.opcode = 8 THEN c.closed := TRUE END;
+      rc := W.Ready
+    ELSIF c.active THEN rc := W.NeedOutput END
+  END
+RETURN rc END Drain;
+END WebSocket.Output.

@@ -1,0 +1,92 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT HTTP, H := WebSocket.Handshake, W := WebSocket, Bytes, IO;
+PROCEDURE Append(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; text: ARRAY OF CHAR);
+VAR i: INTEGER;
+BEGIN i := 0; WHILE text[i] # 0X DO dst[used] := ORD(text[i]); INC(used); INC(i) END END Append;
+
+(* Fixture provider accepts only the RFC example challenge. *)
+PROCEDURE Fixture(VAR input: H.Challenge; VAR output: H.DigestBytes): BOOLEAN;
+VAR text: ARRAY 61 OF CHAR; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  text := "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  ok := TRUE; FOR i := 0 TO 59 DO IF input[i] # ORD(text[i]) THEN ok := FALSE END END;
+  output[0] := 179; output[1] := 122; output[2] := 79; output[3] := 44; output[4] := 192;
+  output[5] := 98; output[6] := 79; output[7] := 22; output[8] := 144; output[9] := 246;
+  output[10] := 70; output[11] := 6; output[12] := 207; output[13] := 56; output[14] := 89;
+  output[15] := 69; output[16] := 178; output[17] := 190; output[18] := 196; output[19] := 234
+RETURN ok END Fixture;
+PROCEDURE Refuse(VAR input: H.Challenge; VAR output: H.DigestBytes): BOOLEAN;
+RETURN FALSE END Refuse;
+
+PROCEDURE Request(VAR wire: ARRAY OF BYTE; mode: INTEGER; VAR used: INTEGER);
+VAR text: ARRAY 256 OF CHAR;
+BEGIN
+  used := 0;
+  text := "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"; Append(wire, used, text);
+  IF mode = 2 THEN text := "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZR==\r\n"; Append(wire, used, text)
+  ELSIF mode = 9 THEN text := "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZ-==\r\n"; Append(wire, used, text)
+  ELSIF mode = 11 THEN text := "Sec-WebSocket-Key: short\r\n"; Append(wire, used, text)
+  ELSIF mode # 7 THEN text := "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"; Append(wire, used, text) END;
+  IF mode = 1 THEN text := "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"; Append(wire, used, text) END;
+  IF mode = 3 THEN text := "Sec-WebSocket-Version: 12\r\n"; Append(wire, used, text)
+  ELSE text := "Sec-WebSocket-Version: 13\r\n"; Append(wire, used, text) END;
+  IF mode = 10 THEN text := "Sec-WebSocket-Version: 13\r\n"; Append(wire, used, text) END;
+  IF mode = 4 THEN text := "Origin: https://example.com\r\nOrigin: https://example.com\r\n"; Append(wire, used, text) END;
+  IF mode = 5 THEN text := "Sec-WebSocket-Extensions: permessage-deflate\r\n"; Append(wire, used, text) END;
+  IF mode = 6 THEN text := "Sec-WebSocket-Protocol: chat\r\n"; Append(wire, used, text) END;
+  IF mode = 13 THEN text := "Origin: https://example.com\r\n"; Append(wire, used, text) END;
+  IF mode = 14 THEN text := "Sec-WebSocket-Keyx: ignored\r\n"; Append(wire, used, text) END;
+  IF mode = 12 THEN text := "Content-Length: 0\r\n"; Append(wire, used, text) END;
+  IF mode = 8 THEN text := "Connection: close\r\n"; Append(wire, used, text) END;
+  text := "\r\n"; Append(wire, used, text)
+END Request;
+
+PROCEDURE main(): INTEGER;
+VAR parser: HTTP.Parser; writer: HTTP.Writer; body: Bytes.Range; decoder: W.Decoder; event: W.Event;
+    fields: ARRAY 32 OF HTTP.Field; headData: ARRAY 4096 OF BYTE; line: ARRAY 1024 OF BYTE; backing: ARRAY 1024 OF BYTE;
+    wire: ARRAY 512 OF BYTE; response: ARRAY 256 OF BYTE; expected: ARRAY 256 OF BYTE;
+    out: ARRAY 5 OF BYTE; text: ARRAY 256 OF CHAR; n, used, head, expectedLen, got, i, mode, rc, before: INTEGER;
+BEGIN
+  Request(wire, 0, head); used := head;
+  wire[used] := 129; wire[used + 1] := 133; wire[used + 2] := 55; wire[used + 3] := 250;
+  wire[used + 4] := 33; wire[used + 5] := 61; wire[used + 6] := 127; wire[used + 7] := 159;
+  wire[used + 8] := 77; wire[used + 9] := 81; wire[used + 10] := 88; INC(used, 11);
+  ASSERT(HTTP.ResetUpgrade(parser, headData, fields, line, 1024, 4096, 32));
+  ASSERT(HTTP.Feed(parser, headData, fields, line, wire, 0, used, n, body) = HTTP.Headers); ASSERT((n = head) & HTTP.UpgradeReady(parser));
+  ASSERT(H.Accept(parser, headData, fields, TRUE, Fixture, writer, backing) = H.Ok);
+  before := HTTP.Pending(writer); ASSERT(before > 0);
+  ASSERT(H.Accept(parser, headData, fields, FALSE, Fixture, writer, backing) = H.Rejected); ASSERT(HTTP.Pending(writer) = before);
+  ASSERT(H.Accept(parser, headData, fields, TRUE, Refuse, writer, backing) = H.DigestFailed); ASSERT(HTTP.Pending(writer) = before);
+  ASSERT(H.Accept(parser, headData, fields, TRUE, Fixture, writer, backing) = H.WriterFailed); ASSERT(HTTP.Pending(writer) = before);
+  expectedLen := 0;
+  text := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"; Append(expected, expectedLen, text);
+  ASSERT(HTTP.Pull(writer, backing, response, 0, LEN(response), got) = IO.Ok);
+  ASSERT(got = expectedLen); FOR i := 0 TO got - 1 DO ASSERT(response[i] = expected[i]) END;
+  ASSERT(W.Open(decoder, W.Server, 5, 5) = W.Ok);
+  ASSERT(W.Feed(decoder, wire, head, used - head, out, n, event) = W.Ready);
+  ASSERT((n = 11) & (event.kind = W.Data) & (event.count = 5));
+  ASSERT((out[0] = 72) & (out[1] = 101) & (out[2] = 108) & (out[3] = 108) & (out[4] = 111));
+
+  FOR mode := 1 TO 12 DO
+    Request(wire, mode, used); ASSERT(HTTP.ResetUpgrade(parser, headData, fields, line, 1024, 4096, 32));
+    rc := HTTP.Feed(parser, headData, fields, line, wire, 0, used, n, body);
+    IF (mode = 8) OR (mode = 12) THEN ASSERT(rc # HTTP.Headers)
+    ELSE ASSERT(rc = HTTP.Headers); ASSERT(H.Accept(parser, headData, fields, TRUE, Fixture, writer, backing) = H.Rejected) END
+  END;
+  FOR mode := 13 TO 14 DO
+    Request(wire, mode, used); ASSERT(HTTP.ResetUpgrade(parser, headData, fields, line, 1024, 4096, 32));
+    ASSERT(HTTP.Feed(parser, headData, fields, line, wire, 0, used, n, body) = HTTP.Headers);
+    rc := H.Accept(parser, headData, fields, TRUE, Fixture, writer, backing);
+    ASSERT((rc = H.Ok) & (HTTP.Pending(writer) = expectedLen));
+    ASSERT(HTTP.Pull(writer, backing, response, 0, LEN(response), got) = IO.Ok)
+  END;
+  Request(wire, 0, used); ASSERT(HTTP.ResetUpgrade(parser, headData, fields, line, 1024, 4096, 32));
+  ASSERT(HTTP.Feed(parser, headData, fields, line, wire, 0, used, n, body) = HTTP.Headers);
+  ASSERT(HTTP.Pending(writer) = 0);
+  ASSERT(HTTP.Reset(parser, headData, fields, line, 1024, 4096, 32, 0));
+  ASSERT(HTTP.Feed(parser, headData, fields, line, wire, 0, used, n, body) = HTTP.Unsupported);
+  ASSERT(~HTTP.UpgradeReady(parser))
+RETURN 0 END main;
+END Main.

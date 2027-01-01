@@ -1,0 +1,17 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT W := WebSocket, Process, Text;
+PROCEDURE main(): INTEGER;
+VAR decoder: W.Decoder; event: W.Event; wire: ARRAY 4 OF BYTE; clear: ARRAY 2 OF BYTE;
+    arg: STRING; n, at, i, consumed: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, n, at) = 0);
+  wire[0] := 129; wire[1] := 2; wire[2] := 104; wire[3] := 105;
+  FOR i := 1 TO n * 1000 DO
+    ASSERT(W.Open(decoder, W.Client, 1024, 1024) = W.Ok);
+    ASSERT(W.Feed(decoder, wire, 0, 4, clear, consumed, event) = W.Ready);
+    ASSERT((consumed = 4) & (event.count = 2) & (clear[1] = 105))
+  END
+RETURN 0 END main;
+END Main.

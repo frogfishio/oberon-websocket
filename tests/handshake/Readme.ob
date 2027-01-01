@@ -1,0 +1,42 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT HTTP, Bytes, IO, H := WebSocket.Handshake, W := WebSocket;
+PROCEDURE Fixture(VAR input: H.Challenge; VAR output: H.DigestBytes): BOOLEAN;
+VAR text: ARRAY 61 OF CHAR; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  text := "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  ok := TRUE; FOR i := 0 TO 59 DO IF input[i] # ORD(text[i]) THEN ok := FALSE END END;
+  output[0] := 179; output[1] := 122; output[2] := 79; output[3] := 44; output[4] := 192;
+  output[5] := 98; output[6] := 79; output[7] := 22; output[8] := 144; output[9] := 246;
+  output[10] := 70; output[11] := 6; output[12] := 207; output[13] := 56; output[14] := 89;
+  output[15] := 69; output[16] := 178; output[17] := 190; output[18] := 196; output[19] := 234
+RETURN ok END Fixture;
+
+PROCEDURE main(): INTEGER;
+VAR parser: HTTP.Parser; writer: HTTP.Writer; fields: ARRAY 32 OF HTTP.Field;
+    head: ARRAY 4096 OF BYTE; line: ARRAY 1024 OF BYTE; backing: ARRAY 1024 OF BYTE;
+    wire: ARRAY 512 OF BYTE; response: ARRAY 256 OF BYTE; clear: ARRAY 5 OF BYTE;
+    text: ARRAY 256 OF CHAR; body: Bytes.Range; decoder: W.Decoder; event: W.Event;
+    i, used, consumed, suffix, written, total, rc: INTEGER;
+BEGIN
+  text := "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  WHILE text[used] # 0X DO wire[used] := ORD(text[used]); INC(used) END;
+  (* A masked empty binary frame follows the HTTP request. *)
+  wire[used] := 130; wire[used+1] := 128;
+  FOR i := 2 TO 5 DO wire[used+i] := 0 END; INC(used, 6);
+  ASSERT(HTTP.ResetUpgrade(parser, head, fields, line, 1024, 4096, 32));
+  rc := HTTP.Feed(parser, head, fields, line, wire, 0, used, consumed, body);
+  ASSERT((rc = HTTP.Headers) & HTTP.UpgradeReady(parser));
+  suffix := consumed; (* wire[suffix..used) belongs to the frame decoder *)
+  ASSERT(H.Accept(parser, head, fields, TRUE, Fixture, writer, backing) = H.Ok);
+  WHILE ~HTTP.Sent(writer) DO
+    ASSERT(HTTP.Pull(writer, backing, response, total, LEN(response)-total, written) = IO.Ok);
+    ASSERT(written > 0); INC(total, written)
+  END;
+  ASSERT(total = 129); (* send response[0..total) before any frames *)
+  ASSERT(W.Open(decoder, W.Server, 1024, 1024) = W.Ok);
+  ASSERT(W.Feed(decoder, wire, suffix, used-suffix, clear, consumed, event) = W.Ready);
+  ASSERT((consumed = 6) & (event.kind = W.Data) & (event.count = 0) & event.last)
+RETURN 0 END main;
+END Main.

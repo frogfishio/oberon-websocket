@@ -1,0 +1,117 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Server upgrade validation using a caller-provided SHA-1 provider. *)
+MODULE WebSocket.Handshake;
+IMPORT HTTP, Bytes, IO, Encoding, Base64 := Encoding.Base64;
+CONST Ok* = 0; Rejected* = 1; DigestFailed* = 2; WriterFailed* = 3;
+  OtherKind = 0; KeyKind = 1; VersionKind = 2; OriginKind = 3; ForbiddenKind = 4;
+TYPE
+  (** The 24-byte encoded key followed by the 36-byte WebSocket GUID. LIMITS.md#upgrade-fields *)
+  Challenge* = ARRAY 60 OF BYTE;
+  (** The 20-byte digest produced by the caller's SHA-1 provider. LIMITS.md#upgrade-fields *)
+  DigestBytes* = ARRAY 20 OF BYTE;
+  (** Return FALSE on digest provider failure; do not retain arguments. *)
+  Digest* = PROCEDURE(VAR input: Challenge; VAR output: DigestBytes): BOOLEAN;
+  (* Collected policy-relevant fields; it owns no HTTP parser storage. LIMITS.md#upgrade-fields *)
+  Check = RECORD keys, versions, origins: INTEGER; forbidden: BOOLEAN;
+    key: ARRAY 24 OF BYTE; version: ARRAY 2 OF BYTE (* LIMITS.md#upgrade-fields *)
+  END;
+
+(* Fold ASCII header names for case-insensitive comparison. *)
+PROCEDURE Lower(b: INTEGER): INTEGER;
+BEGIN IF (b >= 65) & (b <= 90) THEN INC(b, 32) END
+RETURN b END Lower;
+
+(* Compare a bounded name against a zero-terminated ASCII pattern. *)
+PROCEDURE NameIs(name: ARRAY OF BYTE; count: INTEGER; text: ARRAY OF CHAR): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  i := 0; same := TRUE;
+  WHILE same & (i < count) DO
+    IF text[i] = 0X THEN same := FALSE ELSE same := Lower(name[i]) = ORD(text[i]) END;
+    INC(i)
+  END;
+  IF same THEN same := text[i] = 0X END
+RETURN same END NameIs;
+
+(* Identify only names relevant to the upgrade; other headers are ignored. LIMITS.md#upgrade-fields *)
+PROCEDURE Kind(name: ARRAY OF BYTE; count: INTEGER): INTEGER;
+VAR pattern: ARRAY 25 OF CHAR; kind: INTEGER;
+BEGIN
+  kind := OtherKind;
+  pattern := "sec-websocket-key"; IF NameIs(name, count, pattern) THEN kind := KeyKind END;
+  pattern := "sec-websocket-version"; IF NameIs(name, count, pattern) THEN kind := VersionKind END;
+  pattern := "origin"; IF NameIs(name, count, pattern) THEN kind := OriginKind END;
+  pattern := "sec-websocket-extensions"; IF NameIs(name, count, pattern) THEN kind := ForbiddenKind END;
+  pattern := "sec-websocket-protocol"; IF NameIs(name, count, pattern) THEN kind := ForbiddenKind END
+RETURN kind END Kind;
+
+(* Accumulate counts and accepted key/version bytes; fail closed on a bad size. LIMITS.md#upgrade-fields *)
+PROCEDURE Observe(VAR check: Check; kind, count: INTEGER; value: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN
+  IF kind = KeyKind THEN
+    INC(check.keys);
+    IF count # 24 THEN check.forbidden := TRUE ELSE FOR i := 0 TO 23 DO check.key[i] := value[i] END END
+  ELSIF kind = VersionKind THEN
+    INC(check.versions);
+    IF count # 2 THEN check.forbidden := TRUE ELSE FOR i := 0 TO 1 DO check.version[i] := value[i] END END
+  ELSIF kind = OriginKind THEN INC(check.origins)
+  ELSIF kind = ForbiddenKind THEN check.forbidden := TRUE END
+END Observe;
+
+(* Validate the collected fields and build an accept value without writer changes. LIMITS.md#upgrade-fields *)
+PROCEDURE Response(check: Check; digest: Digest; VAR response: ARRAY OF BYTE): INTEGER;
+VAR decoded: ARRAY 16 OF BYTE; input: Challenge; hash: DigestBytes; guid: ARRAY 37 OF CHAR;
+    i, written, at, rc, status: INTEGER;
+BEGIN
+  rc := Rejected;
+  IF (check.keys = 1) & (check.versions = 1) & (check.origins <= 1) & ~check.forbidden THEN
+    IF (check.version[0] = 49) & (check.version[1] = 51) THEN
+      status := Base64.Decode(check.key, 24, decoded, written, at);
+      IF (status = Encoding.Ok) & (written = 16) THEN
+        FOR i := 0 TO 23 DO input[i] := check.key[i] END;
+        guid := "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        FOR i := 0 TO 35 DO input[24 + i] := ORD(guid[i]) END;
+        IF ~digest(input, hash) THEN rc := DigestFailed
+        ELSE
+          status := Base64.Encode(hash, 20, response, written);
+          IF (status = Encoding.Ok) & (written = 28) THEN rc := Ok ELSE rc := DigestFailed END
+        END
+      END
+    END
+  END
+RETURN rc END Response;
+
+(** Validate caller-owned HTTP parser storage and start a 101 response in the
+    supplied writer backing only on success. Head and fields must be the same
+    retained arrays used by the parser; all buffers remain caller-owned. A
+    header lookup or copy failure rejects before invoking digest. LIMITS.md#upgrade-fields *)
+PROCEDURE Accept*(p: HTTP.Parser; head: ARRAY OF BYTE; fields: ARRAY OF HTTP.Field;
+                      originAllowed: BOOLEAN; digest: Digest; VAR writer: HTTP.Writer;
+                      VAR backing: ARRAY OF BYTE): INTEGER;
+VAR check: Check; namePart, valuePart: Bytes.Range; name, value: ARRAY 24 OF BYTE;
+    response: ARRAY 28 OF BYTE; i, kind, rc: INTEGER; ok: BOOLEAN;
+BEGIN
+  rc := Rejected;
+  IF HTTP.UpgradeReady(p) & originAllowed & (digest # NIL) THEN
+    FOR i := 0 TO HTTP.HeaderCount(p) - 1 DO
+      ok := HTTP.HeaderAt(p, fields, i, namePart, valuePart);
+      IF ~ok THEN check.forbidden := TRUE
+      ELSIF namePart.count <= LEN(name) THEN
+        ok := HTTP.Copy(p, head, namePart, name, 0);
+        IF ~ok THEN check.forbidden := TRUE
+        ELSE
+          kind := Kind(name, namePart.count);
+          IF ((kind = KeyKind) & (valuePart.count = 24)) OR ((kind = VersionKind) & (valuePart.count = 2)) THEN
+            ok := HTTP.Copy(p, head, valuePart, value, 0); IF ~ok THEN check.forbidden := TRUE END
+          END;
+          Observe(check, kind, valuePart.count, value)
+        END
+      END
+    END;
+    rc := Response(check, digest, response);
+    IF rc = Ok THEN IF HTTP.StartSwitching(writer, backing, response) # IO.Ok THEN rc := WriterFailed END END
+  END
+RETURN rc END Accept;
+END WebSocket.Handshake.
